@@ -12,6 +12,19 @@ Within one source, unseen articles stream continuously from `<head>`
 enrichment into coalesced sink delivery batches without waiting for every
 sibling article to finish scraping.
 
+```mermaid
+flowchart LR
+    Sched["Source Scheduler\n(staggered + SOURCE_CONCURRENCY)"] --> CacheGet["GetHTTPCache\n(ETag, LastModified, lastmod)"]
+    CacheGet --> Fetch["FetchCached Stream\n(decodeDocument / .xml.gz)"]
+    Fetch -->|"304 Not Modified"| Done["Skip Source\n(RecordCrawl metric)"]
+    Fetch -->|"200 OK"| Unseen["State.Unseen\n(Bolt Digest / Redis MGET)"]
+    Unseen --> Enrich["EnrichOne Workers\n(stop at /head or body)"]
+    Enrich -->|"buffered chan"| Coalesce["Non-blocking Coalesce\n(up to 10 / DELIVERY_CONCURRENCY)"]
+    Coalesce --> Fanout["EncodedEvent Fanout\n(SendBatch / SQS / SNS / HTTP)"]
+    Fanout --> Commit["State.Commit\n(WithoutCancel: seen + failed outbox)"]
+    Commit -->|"all batches committed"| CachePut["PutHTTPCache\n(advance validators)"]
+```
+
 ### 1. Fetch
 
 **Package:** `internal/source` (`Sitemap.FetchCached` / `Sitemap.Fetch`)
@@ -124,6 +137,32 @@ batches via `Fanout.SendSink`, applies deterministic exponential backoff +
 jitter (`30s` -> `15m`) with per-sink failure cooldowns, and prunes unknown,
 corrupt, expired (`OUTBOX_MAX_AGE`), or over-limit (`OUTBOX_MAX_ATTEMPTS`) items
 while incrementing telemetry counters.
+
+```mermaid
+sequenceDiagram
+    participant H as Harvester Pipeline
+    participant SA as Healthy Sink A
+    participant SB as Failing Sink B
+    participant S as StateStore (Bolt or Redis)
+    participant O as DrainOutbox Worker
+
+    H->>SA: SendBatch(EncodedEvent)
+    H->>SB: SendBatch(EncodedEvent)
+    SA-->>H: ok
+    SB-->>H: error (503 / timeout)
+
+    Note over H,S: context.WithoutCancel(ctx) bounded by SHUTDOWN_TIMEOUT
+    H->>S: Commit(SeenIDs + OutboxEntry for Sink B)
+    Note over S: Redis writes outbox before seen / Bolt writes atomic tx
+    S-->>H: commit ok
+    H->>S: PutHTTPCache(ETag, LastModified, ChildLastMods)
+
+    Note over O,SB: Later poll (backoff + per-sink cooldown)
+    O->>S: DueOutbox(now)
+    O->>SB: SendSink(Sink B, batch)
+    SB-->>O: ok
+    O->>S: ApplyOutbox(Delivered: Sink B)
+```
 
 ## Scheduling, rate limiting, and observability
 

@@ -58,6 +58,7 @@ __debug_bin*
 .gocache/
 
 dedupe.db
+state.db
 *.key.json
 # Agent skills (installed via `npx skills add`, not part of the Go module)
 .agents/
@@ -66,6 +67,7 @@ skills-lock.json
 
 # Design and planning notes (kept locally, not published)
 docs/design/
+docs/work/
 
 # Editor settings are personal; the shared debug targets are not.
 .vscode/*

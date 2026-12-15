@@ -314,7 +314,8 @@ the full benchmark table:
 | Area | `v0.2.0` | V2 |
 |---|---|---|
 | **500 KB `<head>` HTML parse** | `6.95 ms` / `4.09 MB` / `66,163` allocs (`goquery`) | `4.54 µs` / `5.55 KB` / `73` allocs (**~1,529x faster**, **~737x less heap**) |
-| **Sitemap fetch & XML decode** | Buffers up to 8 MiB, double-parses XML, no `304` or `<lastmod>` skip | Streaming single-pass XML + `.xml.gz`, `304` GET, concurrent index + `<lastmod>` skip |
+| **HTTP sitemap fetch (`274 KB`)** | `4.68 ms` / `2.68 MB` (buffers body, double-parses XML) | `3.89 ms` / `1.49 MB` (`-44.5%` heap on `200`) · `0.04 ms` / `7.7 KB` on `304` (**~115x faster**) |
+| **All 23 sitemap fixtures (`3.52 MB`)** | `56.79 ms` (`62.0 MB/s`) | `46.71 ms` (`75.4 MB/s`, single-pass streaming + `.xml.gz` + `<lastmod>` skip) |
 | **Scheduler & pipeline** | Global `RunOnce` tick; `Enrich` barrier blocks delivery | Staggered per-source schedulers; streaming `EnrichOne` into coalesced batches |
 | **State & partial failure recovery** | Unmarked replay to every sink; Bolt read-path cleanup | Unified `state` (`seen` + failure-only `outbox` + `http_cache`); background Bolt sweep |
 | **Sinks & wire cost** | Marshal per sink; 1 RPC per article on SQS/SNS | Single `EncodedEvent` marshal; SQS/SNS 10-item batching + IAM default creds; optional HTTP batch |
