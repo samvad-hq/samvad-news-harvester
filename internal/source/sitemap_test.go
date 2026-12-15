@@ -66,7 +66,6 @@ func TestFetchBuildsArticles(t *testing.T) {
 	require.Len(t, got, 1)
 
 	a := got[0]
-	require.Equal(t, "test", a.SourceID)
 	require.Equal(t, "Headline", a.Title)
 	require.Equal(t, "https://pub.example/story", a.URL, "the utm parameter is canonicalised away")
 	require.Equal(t, "https://pub.example/story?utm_source=x", a.OriginalURL)

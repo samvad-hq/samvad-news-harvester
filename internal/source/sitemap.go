@@ -223,7 +223,6 @@ func (s *Sitemap) build(src Config, entries []urlEntry) []news.Article {
 		seen[canonical] = struct{}{}
 
 		article := news.Article{
-			SourceID: src.ID,
 			ID:       news.ID(canonical),
 			Title:    strings.TrimSpace(e.News.Title),
 			URL:      canonical,

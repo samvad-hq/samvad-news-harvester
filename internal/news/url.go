@@ -75,7 +75,11 @@ func CanonicalURL(raw string) (string, error) {
 	u.Host = canonicalHost(u.Host, scheme)
 	u.Fragment = ""
 	u.RawFragment = ""
-	u.RawQuery = canonicalQuery(u.Query())
+
+	if u.RawQuery != "" {
+		u.RawQuery = canonicalQuery(u.Query())
+	}
+
 	canonicalPath(u)
 
 	return u.String(), nil
@@ -133,9 +137,30 @@ func canonicalQuery(q url.Values) string {
 	return q.Encode() // url.Values.Encode sorts by key
 }
 
+// Digest returns the raw 32-byte SHA-256 digest for a canonical article URL.
+// Pass the output of CanonicalURL, never a raw URL.
+func Digest(canonicalURL string) [32]byte {
+	return sha256.Sum256([]byte(canonicalURL))
+}
+
 // ID returns the stable identifier for a canonical article URL: the hex
 // SHA-256 of the URL. Pass the output of CanonicalURL, never a raw URL.
 func ID(canonicalURL string) string {
-	sum := sha256.Sum256([]byte(canonicalURL))
+	sum := Digest(canonicalURL)
 	return hex.EncodeToString(sum[:])
+}
+
+// ParseID decodes a 64-character hex article ID into its raw 32-byte digest.
+func ParseID(id string) ([32]byte, error) {
+	var digest [32]byte
+
+	if len(id) != sha256.Size*2 {
+		return digest, fmt.Errorf("news: article id length %d, want %d", len(id), sha256.Size*2)
+	}
+
+	if _, err := hex.Decode(digest[:], []byte(id)); err != nil {
+		return [32]byte{}, fmt.Errorf("news: decode article id: %w", err)
+	}
+
+	return digest, nil
 }
