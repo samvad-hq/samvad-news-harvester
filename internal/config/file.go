@@ -58,14 +58,28 @@ func DecodeFile(path string, dst any) error {
 	case ".yaml", ".yml":
 		dec := yaml.NewDecoder(bytes.NewReader(expanded))
 		dec.KnownFields(true)
-		if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+		err := dec.Decode(dst)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
 			return fmt.Errorf("config: decode yaml %s: %w", path, err)
+		}
+
+		var extra struct{}
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			return fmt.Errorf("config: decode yaml %s: unexpected extra document", path)
 		}
 	case ".json":
 		dec := json.NewDecoder(bytes.NewReader(expanded))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(dst); err != nil {
 			return fmt.Errorf("config: decode json %s: %w", path, err)
+		}
+
+		var extra json.RawMessage
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			return fmt.Errorf("config: decode json %s: unexpected trailing data", path)
 		}
 	default:
 		return fmt.Errorf("config: %s has unsupported extension %q (use .yaml, .yml or .json)", path, ext)

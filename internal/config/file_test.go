@@ -115,6 +115,20 @@ func TestDecodeFileRejects(t *testing.T) {
 		require.NoError(t, config.DecodeFile(writeFile(t, "empty.yaml", "# comment only\n"), &file))
 		require.Empty(t, file.Items)
 	})
+
+	t.Run("trailing json tokens rejected", func(t *testing.T) {
+		var file struct {
+			Items []item `json:"items"`
+		}
+		require.Error(t, config.DecodeFile(writeFile(t, "trailing.json", `{"items":[{"id":"a"}]} trailing`), &file))
+	})
+
+	t.Run("multi document yaml rejected", func(t *testing.T) {
+		var file struct {
+			Items []item `yaml:"items"`
+		}
+		require.Error(t, config.DecodeFile(writeFile(t, "multi.yaml", "items:\n  - id: a\n---\nitems:\n  - id: b\n"), &file))
+	})
 }
 
 func TestValidateList(t *testing.T) {
