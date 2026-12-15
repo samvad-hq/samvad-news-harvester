@@ -1,4 +1,4 @@
-# Bring the harvester up with a Redis dedupe store:
+# Bring the harvester up with a Redis state store (seen, outbox, http_cache):
 #
 #   docker compose up --build
 #
@@ -15,8 +15,8 @@ services:
       # Redis rather than the bbolt default, because a container's
       # filesystem does not survive a rebuild — which is the reason this
       # backend exists. See docs/configuration.md.
-      DEDUPE_BACKEND: redis
-      DEDUPE_REDIS_URL: redis://redis:6379/0
+      STATE_BACKEND: redis
+      STATE_REDIS_URL: redis://redis:6379/0
       LOG_LEVEL: info
       CRAWL_INTERVAL: 15m
     # Uncomment to crawl your own sources and sinks instead of the
@@ -29,10 +29,8 @@ services:
 
   redis:
     image: redis:7-alpine
-    # Dedupe state is a cache with a TTL, not a system of record: losing it
-    # costs one round of redelivered articles, which consumers already
-    # de-duplicate on article.id. appendonly keeps it across a restart
-    # anyway, since that is cheap here.
+    # State holds seen IDs, per-sink outbox retries, and HTTP cache validators.
+    # appendonly keeps it across a restart cheaply.
     command: ["redis-server", "--appendonly", "yes"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]

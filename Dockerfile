@@ -15,7 +15,7 @@ COPY . .
 
 # .dockerignore excludes .git, so the toolchain cannot stamp a revision
 # here. Pass the version in instead:
-#   docker build --build-arg VERSION=v0.2.0 .
+#   docker build --build-arg VERSION=v2.0.0 .
 ARG VERSION=docker
 
 # CGO is off so the result is a static binary that runs on scratch.
@@ -49,10 +49,10 @@ COPY configs/sinks.example.yaml /configs/sinks.yaml
 
 ENV SOURCES_FILE=/configs/sources.yaml \
     SINKS_FILE=/configs/sinks.yaml \
-    DEDUPE_PATH=/data/dedupe.db
+    STATE_PATH=/data/state.db
 
 # 65532 is the conventional non-root uid for distroless-style images.
-# /data must be writable by it when DEDUPE_BACKEND=bolt.
+# /data must be writable by it when STATE_BACKEND=bolt.
 USER 65532:65532
 
 VOLUME ["/data"]
