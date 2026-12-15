@@ -1,9 +1,11 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,13 +14,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// envRef matches ${VAR}. Only the braced form is expanded: a bare $NAME
-// would also match values that merely contain a dollar sign, and this
-// file is where credentials live.
+// envRef matches ${VAR}. Only the braced form is expanded so literal dollar
+// signs in values or credentials remain untouched.
 var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 // Item is one entry in a configuration list. Both source.Config and
-// sink.Config implement it, which is what lets one loader serve both.
+// sink.Config implement it, letting one generic validator check both files.
 type Item interface {
 	// Ident returns the entry's unique identifier, used to reject duplicates.
 	Ident() string
@@ -26,8 +27,6 @@ type Item interface {
 	Validate() error
 }
 
-// expandEnv replaces only ${VAR} references from the environment, not bare
-// $NAME, so values containing a dollar sign like p$5cr3t or $.foo survive.
 func expandEnv(raw []byte) []byte {
 	return envRef.ReplaceAllFunc(raw, func(m []byte) []byte {
 		name := envRef.FindSubmatch(m)[1]
@@ -35,13 +34,13 @@ func expandEnv(raw []byte) []byte {
 	})
 }
 
-// DecodeFile reads path and decodes it into dst. The format is chosen by
-// file extension: .yaml and .yml as YAML, .json as JSON.
+// DecodeFile reads path and decodes it strictly into dst, rejecting unknown
+// fields so typos fail at startup. The format is chosen by file extension:
+// .yaml and .yml as YAML, .json as JSON.
 //
-// Only ${VAR} references (braced form) are expanded from the environment
-// before decoding, so credentials live in the environment rather than in
-// the file. A bare $NAME is not expanded. An unset variable expands to an
-// empty string, which validation then rejects with a message naming the field.
+// Only braced ${VAR} references are expanded from the environment before
+// decoding. An unset variable expands to an empty string so validation names
+// the missing field.
 func DecodeFile(path string, dst any) error {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -57,16 +56,21 @@ func DecodeFile(path string, dst any) error {
 
 	switch ext := strings.ToLower(filepath.Ext(path)); ext {
 	case ".yaml", ".yml":
-		if err := yaml.Unmarshal(expanded, dst); err != nil {
+		dec := yaml.NewDecoder(bytes.NewReader(expanded))
+		dec.KnownFields(true)
+		if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
 			return fmt.Errorf("config: decode yaml %s: %w", path, err)
 		}
 	case ".json":
-		if err := json.Unmarshal(expanded, dst); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(expanded))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(dst); err != nil {
 			return fmt.Errorf("config: decode json %s: %w", path, err)
 		}
 	default:
 		return fmt.Errorf("config: %s has unsupported extension %q (use .yaml, .yml or .json)", path, ext)
 	}
+
 	return nil
 }
 
@@ -81,7 +85,7 @@ func ValidateList[T Item](items []T) error {
 	seen := make(map[string]int, len(items))
 
 	for i, it := range items {
-		// Check validity and duplicates independently so both errors are reported.
+		// Check validity and duplicates independently so both errors surface.
 		if err := it.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("entry %d: %w", i, err))
 		}

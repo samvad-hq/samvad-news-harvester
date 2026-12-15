@@ -144,20 +144,20 @@ const maxArticleBodyBytes int64 = 1 << 20
 // Config.Validate has already rejected any backend name that is not one of
 // these three, and has checked that the fields each one needs are present.
 func openDeduper(ctx context.Context, cfg *config.Config) (harvest.Deduper, func() error, error) {
-	switch cfg.DedupeBackend {
-	case config.DedupeNone:
+	switch cfg.StateBackend {
+	case config.StateNone:
 		var store dedupe.Noop
 		return store, store.Close, nil
 
-	case config.DedupeRedis:
-		store, err := dedupe.OpenRedis(ctx, cfg.DedupeRedisURL, cfg.DedupeTTL)
+	case config.StateRedis:
+		store, err := dedupe.OpenRedis(ctx, cfg.StateRedisURL, cfg.StateTTL)
 		if err != nil {
 			return nil, nil, err
 		}
 		return store, store.Close, nil
 
 	default:
-		store, err := dedupe.OpenBolt(cfg.DedupePath, cfg.DedupeTTL, cfg.DedupeCleanupInterval)
+		store, err := dedupe.OpenBolt(cfg.StatePath, cfg.StateTTL, cfg.StateCleanupInterval)
 		if err != nil {
 			return nil, nil, err
 		}

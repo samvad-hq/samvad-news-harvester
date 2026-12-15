@@ -93,6 +93,28 @@ func TestDecodeFileRejects(t *testing.T) {
 		}
 		require.Error(t, config.DecodeFile(writeFile(t, "bad.yaml", "items:\n  - id: [unclosed\n"), &file))
 	})
+
+	t.Run("unknown yaml field", func(t *testing.T) {
+		var file struct {
+			Items []item `yaml:"items"`
+		}
+		require.Error(t, config.DecodeFile(writeFile(t, "typo.yaml", "items:\n  - id: a\n    extra_field: unexpected\n"), &file))
+	})
+
+	t.Run("unknown json field", func(t *testing.T) {
+		var file struct {
+			Items []item `json:"items"`
+		}
+		require.Error(t, config.DecodeFile(writeFile(t, "typo.json", `{"items":[{"id":"a","extra_field":"unexpected"}]}`), &file))
+	})
+
+	t.Run("empty yaml yields zero items without decode error", func(t *testing.T) {
+		var file struct {
+			Items []item `yaml:"items"`
+		}
+		require.NoError(t, config.DecodeFile(writeFile(t, "empty.yaml", "# comment only\n"), &file))
+		require.Empty(t, file.Items)
+	})
 }
 
 func TestValidateList(t *testing.T) {
