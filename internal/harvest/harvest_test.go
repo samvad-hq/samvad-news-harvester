@@ -550,15 +550,26 @@ func TestStreamingEnrichToDeliverHasNoStageBarrierAndCoalesces(t *testing.T) {
 	t.Parallel()
 
 	releaseSlow := make(chan struct{})
-	deliveredFast := make(chan struct{})
-	var deliveredOnce sync.Once
+	deliveredFirst := make(chan struct{})
+	var firstOnce sync.Once
+	var fastEnriched atomic.Int64
+	allFastQueued := make(chan struct{})
+	var queuedOnce sync.Once
 
 	batchOut := &recordingBatchSink{
 		recordingSink: recordingSink{
 			name: "batch",
-			onSend: func(_ context.Context, enc news.EncodedEvent) error {
-				if enc.Event.Article.ID == "fast-1" {
-					deliveredOnce.Do(func() { close(deliveredFast) })
+			onSend: func(ctx context.Context, enc news.EncodedEvent) error {
+				if enc.Event.Article.ID != "slow-0" {
+					firstOnce.Do(func() {
+						close(deliveredFirst)
+						// Wait briefly until remaining fast articles finish EnrichOne
+						// so the next pull deterministically observes coalescing.
+						select {
+						case <-allFastQueued:
+						case <-ctx.Done():
+						}
+					})
 				}
 				return nil
 			},
@@ -572,8 +583,17 @@ func TestStreamingEnrichToDeliverHasNoStageBarrierAndCoalesces(t *testing.T) {
 				case <-releaseSlow:
 				case <-ctx.Done():
 				}
+				art.Description = "stream-enriched"
+				return art
 			}
 			art.Description = "stream-enriched"
+			if fastEnriched.Add(1) == 3 {
+				// Give workers one scheduler turn to enqueue into enrichedCh.
+				go func() {
+					time.Sleep(15 * time.Millisecond)
+					queuedOnce.Do(func() { close(allFastQueued) })
+				}()
+			}
 			return art
 		},
 	}
@@ -601,8 +621,9 @@ func TestStreamingEnrichToDeliverHasNoStageBarrierAndCoalesces(t *testing.T) {
 	}()
 
 	select {
-	case <-deliveredFast:
+	case <-deliveredFirst:
 	case <-time.After(3 * time.Second):
+		queuedOnce.Do(func() { close(allFastQueued) })
 		close(releaseSlow)
 		t.Fatal("fast articles stalled behind slow article enrichment")
 	}
@@ -611,7 +632,7 @@ func TestStreamingEnrichToDeliverHasNoStageBarrierAndCoalesces(t *testing.T) {
 	require.NoError(t, <-runDone)
 	require.Len(t, batchOut.events(), 4)
 	require.ElementsMatch(t, []string{"slow-0", "fast-1", "fast-2", "fast-3"}, st.markedIDs())
-	require.LessOrEqual(t, batchOut.batches.Load(), int64(3), "ready items coalesce into shared batch calls")
+	require.LessOrEqual(t, batchOut.batches.Load(), int64(3), "queued items coalesce into fewer batch calls")
 }
 
 func TestDeliveryRespectsConcurrencyLimit(t *testing.T) {
