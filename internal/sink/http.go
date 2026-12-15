@@ -10,25 +10,27 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/samvad-hq/samvad-news-harvester/internal/news"
 )
 
-// maxErrorBodyBytes bounds how much of a failing response is quoted back
-// in the error.
 const maxErrorBodyBytes = 512
 
-// HTTP delivers events to a webhook.
+// HTTP delivers events to a webhook, either individually or as a JSON array when
+// Batch is enabled.
 type HTTP struct {
 	id       string
 	method   string
 	url      string
 	redacted string
+	batch    bool
 	headers  map[string]string
 	client   *http.Client
 }
 
-// NewHTTP returns a webhook sink.
+// NewHTTP returns a webhook sink with pooled HTTP connections.
 func NewHTTP(id string, cfg HTTPConfig) (*HTTP, error) {
 	method := cfg.Method
 	if method == "" {
@@ -38,31 +40,87 @@ func NewHTTP(id string, cfg HTTPConfig) (*HTTP, error) {
 	if timeout <= 0 {
 		timeout = defaultHTTPTimeout
 	}
+
+	transport := &http.Transport{
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:   true,
+	}
+
 	return &HTTP{
 		id:       id,
 		method:   method,
 		url:      cfg.URL,
 		redacted: redactURL(cfg.URL),
+		batch:    cfg.Batch,
 		headers:  cfg.Headers,
-		client:   &http.Client{Timeout: timeout},
+		client:   &http.Client{Timeout: timeout, Transport: transport},
 	}, nil
 }
 
 // Name returns the sink ID.
 func (h *HTTP) Name() string { return h.id }
 
-// Send posts the event as JSON. A non-2xx response is an error, with a
-// bounded snippet of the body so the cause is visible in the log.
-func (h *HTTP) Send(ctx context.Context, evt news.Event) error {
-	payload, err := json.Marshal(evt)
+// Send posts a single pre-marshaled event as JSON.
+func (h *HTTP) Send(ctx context.Context, enc news.EncodedEvent) error {
+	payload, err := payloadBytes(enc)
 	if err != nil {
-		return fmt.Errorf("marshal event: %w", err)
+		return err
+	}
+	return h.postPayload(ctx, payload)
+}
+
+// SendBatch delivers evts as one JSON array when batch mode is enabled, or
+// dispatches single requests otherwise.
+func (h *HTTP) SendBatch(ctx context.Context, evts []news.EncodedEvent) []error {
+	if len(evts) == 0 {
+		return nil
 	}
 
+	errs := make([]error, len(evts))
+	if !h.batch {
+		if len(evts) == 1 {
+			errs[0] = h.Send(ctx, evts[0])
+			return errs
+		}
+
+		var wg sync.WaitGroup
+		for i, evt := range evts {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = h.Send(ctx, evt)
+			}()
+		}
+		wg.Wait()
+		return errs
+	}
+
+	payload, err := encodeJSONArray(evts)
+	if err != nil {
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
+
+	batchErr := h.postPayload(ctx, payload)
+	if batchErr != nil {
+		for i := range errs {
+			errs[i] = batchErr
+		}
+	}
+
+	return errs
+}
+
+func (h *HTTP) postPayload(ctx context.Context, payload []byte) error {
 	req, err := http.NewRequestWithContext(ctx, h.method, h.url, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
+
 	for k, v := range h.headers {
 		req.Header.Set(k, v)
 	}
@@ -73,29 +131,58 @@ func (h *HTTP) Send(ctx context.Context, evt news.Event) error {
 		return fmt.Errorf("post to %s: %w", h.redacted, stripRequestURL(err))
 	}
 	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body) // drain small error/ack body so connection returns to pool
+		_ = resp.Body.Close()                 // response fully consumed or drained
 	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		if readErr != nil {
+			body = nil
+		}
 		return fmt.Errorf("webhook returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+
 	return nil
 }
 
-// stripRequestURL unwraps a *url.Error to the network failure it carries.
-//
-// net/http.Client.Do wraps every transport failure in a *url.Error whose
-// own Error() string embeds the full request URL verbatim — so redacting
-// h.url before formatting our own message is not enough on its own; %w
-// on the raw err would still print the secret path through the wrapped
-// error's text. The network error url.Error carries (a dial failure, a
-// context error) never contains the URL, so unwrapping to it keeps
-// errors.Is/As working — including the context-cancellation case this
-// sink is tested against — while dropping the leak. Anything that is not
-// a *url.Error is returned unchanged, which is what err already was
-// before this fix.
+func payloadBytes(enc news.EncodedEvent) ([]byte, error) {
+	if len(enc.JSON) > 0 {
+		return enc.JSON, nil
+	}
+
+	raw, err := json.Marshal(enc.Event)
+	if err != nil {
+		return nil, fmt.Errorf("marshal event %s: %w", enc.Event.Article.ID, err)
+	}
+	return raw, nil
+}
+
+func encodeJSONArray(evts []news.EncodedEvent) ([]byte, error) {
+	total := 2 + len(evts)
+	for _, enc := range evts {
+		total += len(enc.JSON)
+	}
+
+	var buf bytes.Buffer
+	buf.Grow(total)
+	buf.WriteByte('[')
+
+	for i, enc := range evts {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		raw, err := payloadBytes(enc)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(raw)
+	}
+
+	buf.WriteByte(']')
+	return buf.Bytes(), nil
+}
+
 func stripRequestURL(err error) error {
 	var uerr *url.Error
 	if errors.As(err, &uerr) {
@@ -104,14 +191,6 @@ func stripRequestURL(err error) error {
 	return err
 }
 
-// redactURL returns a form of raw safe to put in a log or error message.
-// For a Slack, Discord or Microsoft Teams incoming webhook the URL itself
-// is the bearer credential — the token lives in the path — so this keeps
-// only the scheme and host, which is enough for an operator to tell one
-// failing webhook from another, and drops everything that could be a
-// secret: userinfo, query string, and the path itself, which is replaced
-// with a marker rather than reproduced. A URL with no path (or just "/")
-// carries nothing to redact and is returned as-is.
 func redactURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync"
 	"testing"
 
 	"github.com/samvad-hq/samvad-news-harvester/internal/news"
@@ -18,21 +19,53 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// fakeSink records what it was asked to send and can be made to fail.
+func encodeTestEvent(t *testing.T, id string) news.EncodedEvent {
+	t.Helper()
+	enc, err := news.EncodeEvent(news.NewEvent("s", "S", news.Article{ID: id}))
+	require.NoError(t, err)
+	return enc
+}
+
 type fakeSink struct {
 	name string
 	err  error
-	sent []news.Event
+	mu   sync.Mutex
+	sent []news.EncodedEvent
 }
 
 func (f *fakeSink) Name() string { return f.name }
 
-func (f *fakeSink) Send(_ context.Context, evt news.Event) error {
+func (f *fakeSink) Send(_ context.Context, evt news.EncodedEvent) error {
 	if f.err != nil {
 		return f.err
 	}
+	f.mu.Lock()
 	f.sent = append(f.sent, evt)
+	f.mu.Unlock()
 	return nil
+}
+
+type fakeBatchSink struct {
+	name       string
+	batches    [][]news.EncodedEvent
+	failForIDs map[string]error
+}
+
+func (f *fakeBatchSink) Name() string { return f.name }
+
+func (f *fakeBatchSink) Send(ctx context.Context, evt news.EncodedEvent) error {
+	return f.SendBatch(ctx, []news.EncodedEvent{evt})[0]
+}
+
+func (f *fakeBatchSink) SendBatch(_ context.Context, evts []news.EncodedEvent) []error {
+	f.batches = append(f.batches, evts)
+	errs := make([]error, len(evts))
+	for i, evt := range evts {
+		if err, ok := f.failForIDs[evt.Event.Article.ID]; ok {
+			errs[i] = err
+		}
+	}
+	return errs
 }
 
 func TestFanoutDeliversToEverySink(t *testing.T) {
@@ -42,7 +75,7 @@ func TestFanoutDeliversToEverySink(t *testing.T) {
 	b := &fakeSink{name: "b"}
 	fan := sink.NewFanout([]sink.Sink{a, b}, discardLogger())
 
-	res := fan.Send(context.Background(), news.NewEvent("s", "S", news.Article{ID: "x"}))
+	res := fan.Send(t.Context(), news.NewEvent("s", "S", news.Article{ID: "x"}))
 
 	require.True(t, res.OK())
 	require.NoError(t, res.Err())
@@ -50,11 +83,45 @@ func TestFanoutDeliversToEverySink(t *testing.T) {
 	require.Empty(t, res.Failed)
 	require.Len(t, a.sent, 1)
 	require.Len(t, b.sent, 1)
+	require.NotEmpty(t, a.sent[0].JSON)
 }
 
-// This is the C2 regression test. A partial success must not report OK,
-// because the caller marks the article seen on OK and the failing sink
-// would then never see it again.
+func TestFanoutSendBatchAndSendSink(t *testing.T) {
+	t.Parallel()
+
+	boom := errors.New("rejected item")
+	batcher := &fakeBatchSink{
+		name:       "batcher",
+		failForIDs: map[string]error{"id-2": boom},
+	}
+	single := &fakeSink{name: "single"}
+	fan := sink.NewFanout([]sink.Sink{batcher, single}, discardLogger())
+
+	evts := []news.EncodedEvent{
+		encodeTestEvent(t, "id-1"),
+		encodeTestEvent(t, "id-2"),
+	}
+
+	results := fan.SendBatch(t.Context(), evts)
+	require.Len(t, results, 2)
+	require.Len(t, batcher.batches, 1, "BatchSink must receive all events in one batch call")
+
+	require.True(t, results[0].OK())
+	require.False(t, results[1].OK())
+	require.Equal(t, []string{"single"}, results[1].Delivered)
+	require.ErrorIs(t, results[1].Failed["batcher"], boom)
+
+	// SendSink targets one sink directly (used by outbox retries).
+	errs, found := fan.SendSink(t.Context(), "batcher", evts)
+	require.True(t, found)
+	require.Len(t, errs, 2)
+	require.NoError(t, errs[0])
+	require.ErrorIs(t, errs[1], boom)
+
+	_, foundMissing := fan.SendSink(t.Context(), "removed-sink", evts)
+	require.False(t, foundMissing)
+}
+
 func TestPartialFailureIsNotOK(t *testing.T) {
 	t.Parallel()
 
@@ -63,7 +130,7 @@ func TestPartialFailureIsNotOK(t *testing.T) {
 	bad := &fakeSink{name: "webhook", err: boom}
 	fan := sink.NewFanout([]sink.Sink{ok, bad}, discardLogger())
 
-	res := fan.Send(context.Background(), news.NewEvent("s", "S", news.Article{ID: "x"}))
+	res := fan.Send(t.Context(), news.NewEvent("s", "S", news.Article{ID: "x"}))
 
 	require.False(t, res.OK(), "one sink failed, so the article is not delivered")
 	require.Equal(t, []string{"sqs"}, res.Delivered)
@@ -72,10 +139,6 @@ func TestPartialFailureIsNotOK(t *testing.T) {
 	require.ErrorIs(t, res.Err(), boom)
 }
 
-// TestFanoutLogsEachFailedSink pins the fix for a dead logger: Fanout took
-// a *slog.Logger and never called it, so the only record of a rejected
-// event was a Result the caller had to inspect correctly. A failure must
-// now produce a log line naming the sink and the article.
 func TestFanoutLogsEachFailedSink(t *testing.T) {
 	t.Parallel()
 
@@ -85,7 +148,7 @@ func TestFanoutLogsEachFailedSink(t *testing.T) {
 	boom := errors.New("webhook unreachable")
 	fan := sink.NewFanout([]sink.Sink{&fakeSink{name: "webhook", err: boom}}, logger)
 
-	res := fan.Send(context.Background(), news.NewEvent("s", "S", news.Article{ID: "art-1"}))
+	res := fan.Send(t.Context(), news.NewEvent("s", "S", news.Article{ID: "art-1"}))
 	require.False(t, res.OK())
 
 	var line map[string]any
@@ -107,7 +170,7 @@ func TestFanoutReportsEverySinkThatFailed(t *testing.T) {
 		&fakeSink{name: "b", err: second},
 	}, discardLogger())
 
-	res := fan.Send(context.Background(), news.NewEvent("s", "S", news.Article{ID: "x"}))
+	res := fan.Send(t.Context(), news.NewEvent("s", "S", news.Article{ID: "x"}))
 
 	require.False(t, res.OK())
 	require.Empty(t, res.Delivered)
@@ -120,7 +183,7 @@ func TestFanoutWithNoSinksIsNotOK(t *testing.T) {
 	t.Parallel()
 
 	fan := sink.NewFanout(nil, discardLogger())
-	res := fan.Send(context.Background(), news.NewEvent("s", "S", news.Article{ID: "x"}))
+	res := fan.Send(t.Context(), news.NewEvent("s", "S", news.Article{ID: "x"}))
 
 	require.False(t, res.OK(), "delivering to nothing is not delivery")
 	require.Zero(t, fan.Len())
@@ -136,8 +199,6 @@ func TestFanoutDropsNilSinks(t *testing.T) {
 func TestFanoutSendsConcurrently(t *testing.T) {
 	t.Parallel()
 
-	// Each sink blocks until all three have arrived; a sequential fan-out
-	// would deadlock and fail the test by timeout.
 	gate := make(chan struct{}, 3)
 	release := make(chan struct{})
 
@@ -151,7 +212,7 @@ func TestFanoutSendsConcurrently(t *testing.T) {
 		close(release)
 	}()
 
-	res := fan.Send(context.Background(), news.NewEvent("s", "S", news.Article{ID: "x"}))
+	res := fan.Send(t.Context(), news.NewEvent("s", "S", news.Article{ID: "x"}))
 	require.True(t, res.OK())
 }
 
@@ -163,7 +224,7 @@ type gatedSink struct {
 
 func (g *gatedSink) Name() string { return g.name }
 
-func (g *gatedSink) Send(context.Context, news.Event) error {
+func (g *gatedSink) Send(context.Context, news.EncodedEvent) error {
 	g.gate <- struct{}{}
 	<-g.release
 	return nil

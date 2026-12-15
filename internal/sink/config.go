@@ -54,6 +54,7 @@ type HTTPConfig struct {
 	URL     string            `yaml:"url" json:"url"`
 	Method  string            `yaml:"method" json:"method"`
 	Timeout time.Duration     `yaml:"timeout" json:"timeout"`
+	Batch   bool              `yaml:"batch" json:"batch"`
 	Headers map[string]string `yaml:"headers" json:"headers"`
 }
 

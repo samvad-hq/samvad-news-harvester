@@ -97,13 +97,13 @@ type recordingSink struct {
 
 func (r *recordingSink) Name() string { return r.name }
 
-func (r *recordingSink) Send(_ context.Context, evt news.Event) error {
+func (r *recordingSink) Send(_ context.Context, evt news.EncodedEvent) error {
 	if r.err != nil {
 		return r.err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.got = append(r.got, evt)
+	r.got = append(r.got, evt.Event)
 	return nil
 }
 
@@ -528,7 +528,7 @@ func newBarrierSink(name string, want int) *barrierSink {
 
 func (b *barrierSink) Name() string { return b.name }
 
-func (b *barrierSink) Send(context.Context, news.Event) error {
+func (b *barrierSink) Send(context.Context, news.EncodedEvent) error {
 	b.mu.Lock()
 	b.arrived++
 	last := b.arrived == b.want
@@ -584,7 +584,7 @@ type concurrencySink struct {
 
 func (c *concurrencySink) Name() string { return c.name }
 
-func (c *concurrencySink) Send(context.Context, news.Event) error {
+func (c *concurrencySink) Send(context.Context, news.EncodedEvent) error {
 	n := c.inFlight.Add(1)
 	for {
 		peak := c.peak.Load()
@@ -634,9 +634,9 @@ type reverseDelaySink struct {
 
 func (r *reverseDelaySink) Name() string { return r.name }
 
-func (r *reverseDelaySink) Send(_ context.Context, evt news.Event) error {
+func (r *reverseDelaySink) Send(_ context.Context, evt news.EncodedEvent) error {
 	for i, id := range r.ids {
-		if id == evt.Article.ID {
+		if id == evt.Event.Article.ID {
 			time.Sleep(time.Duration(i+1) * 20 * time.Millisecond)
 			break
 		}

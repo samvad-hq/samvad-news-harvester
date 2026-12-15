@@ -32,6 +32,7 @@ sinks:
     http:
       url: ${TEST_WEBHOOK_URL}
       timeout: 10s
+      batch: true
       headers:
         Authorization: Bearer secret
 `)
@@ -47,6 +48,7 @@ sinks:
 	require.False(t, got[1].IsEnabled())
 	require.Equal(t, "https://hooks.example/news", got[1].HTTP.URL)
 	require.Equal(t, 10*time.Second, got[1].HTTP.Timeout)
+	require.True(t, got[1].HTTP.Batch)
 	require.Equal(t, "POST", got[1].HTTP.Method, "method defaults to POST")
 }
 

@@ -10,25 +10,16 @@ import (
 	"google.golang.org/api/option"
 )
 
-// PubSub delivers events to a Google Cloud Pub/Sub topic.
-//
-// topic.Publish queues the message with the client's internal bundler and
-// returns immediately; Send then blocks on the result until the library
-// confirms delivery or the context ends.
-//
-// The pipeline delivers a source's articles concurrently, up to
-// DELIVERY_CONCURRENCY at once, so the bundler generally has several
-// messages in flight per topic to coalesce. Setting DELIVERY_CONCURRENCY
-// to 1 makes delivery sequential again and leaves the bundler nothing to
-// batch except what overlapping sources happen to contribute.
+// PubSub delivers events to a Google Cloud Pub/Sub topic using the client
+// library's built-in message bundler.
 type PubSub struct {
 	id     string
 	client *pubsub.Client
 	topic  *pubsub.Topic
 }
 
-// NewPubSub returns a Pub/Sub sink. A blank credentials file falls back to
-// application default credentials.
+// NewPubSub returns a Pub/Sub sink. A blank credentials file uses application
+// default credentials.
 func NewPubSub(ctx context.Context, id string, cfg PubSubConfig) (*PubSub, error) {
 	var opts []option.ClientOption
 	if cfg.CredentialsFile != "" {
@@ -39,32 +30,36 @@ func NewPubSub(ctx context.Context, id string, cfg PubSubConfig) (*PubSub, error
 	if err != nil {
 		return nil, fmt.Errorf("sink %s: create pubsub client: %w", id, err)
 	}
+
 	return &PubSub{id: id, client: client, topic: client.Topic(cfg.Topic)}, nil
 }
 
 // Name returns the sink ID.
 func (p *PubSub) Name() string { return p.id }
 
-// Send publishes one event, blocking until the library confirms it. See
-// the type doc for when the library's bundler actually has more than one
-// message to coalesce.
-func (p *PubSub) Send(ctx context.Context, evt news.Event) error {
-	payload, err := json.Marshal(evt)
-	if err != nil {
-		return fmt.Errorf("marshal event: %w", err)
+// Send publishes one pre-marshaled event, blocking until confirmed or cancelled.
+func (p *PubSub) Send(ctx context.Context, enc news.EncodedEvent) error {
+	payload := enc.JSON
+	if len(payload) == 0 {
+		var err error
+		payload, err = json.Marshal(enc.Event)
+		if err != nil {
+			return fmt.Errorf("marshal event: %w", err)
+		}
 	}
 
 	result := p.topic.Publish(ctx, &pubsub.Message{
 		Data:       payload,
-		Attributes: map[string]string{"source_id": evt.SourceID},
+		Attributes: map[string]string{"source_id": enc.Event.SourceID},
 	})
 	if _, err := result.Get(ctx); err != nil {
 		return fmt.Errorf("publish to pubsub: %w", err)
 	}
+
 	return nil
 }
 
-// Close stops the topic's publisher goroutines and releases the client.
+// Close flushes the topic bundler and closes the Pub/Sub client.
 func (p *PubSub) Close() error {
 	p.topic.Stop()
 	return p.client.Close()

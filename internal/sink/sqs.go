@@ -44,17 +44,21 @@ func (s *SQS) Name() string { return s.id }
 
 // Send delivers one event as a JSON message body, with the source ID as a
 // message attribute so consumers can filter without parsing the payload.
-func (s *SQS) Send(ctx context.Context, evt news.Event) error {
-	payload, err := json.Marshal(evt)
-	if err != nil {
-		return fmt.Errorf("marshal event: %w", err)
+func (s *SQS) Send(ctx context.Context, enc news.EncodedEvent) error {
+	payload := enc.JSON
+	if len(payload) == 0 {
+		var err error
+		payload, err = json.Marshal(enc.Event)
+		if err != nil {
+			return fmt.Errorf("marshal event: %w", err)
+		}
 	}
 
-	_, err = s.api.SendMessage(ctx, &sqs.SendMessageInput{
+	_, err := s.api.SendMessage(ctx, &sqs.SendMessageInput{
 		QueueUrl:    aws.String(s.queueURL),
 		MessageBody: aws.String(string(payload)),
 		MessageAttributes: map[string]types.MessageAttributeValue{
-			"source_id": {DataType: aws.String("String"), StringValue: aws.String(evt.SourceID)},
+			"source_id": {DataType: aws.String("String"), StringValue: aws.String(enc.Event.SourceID)},
 		},
 	})
 	if err != nil {

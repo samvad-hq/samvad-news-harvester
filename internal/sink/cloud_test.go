@@ -35,8 +35,9 @@ func TestSQSSendsTheEventAsJSON(t *testing.T) {
 	api := &fakeSQS{}
 	s := &SQS{id: "sqs", queueURL: "https://sqs.example/q", api: api}
 
-	evt := news.NewEvent("thehindu", "The Hindu", news.Article{ID: "abc"})
-	require.NoError(t, s.Send(context.Background(), evt))
+	enc, err := news.EncodeEvent(news.NewEvent("thehindu", "The Hindu", news.Article{ID: "abc"}))
+	require.NoError(t, err)
+	require.NoError(t, s.Send(context.Background(), enc))
 
 	require.Equal(t, "sqs", s.Name())
 	require.Equal(t, "https://sqs.example/q", aws.ToString(api.input.QueueUrl))
@@ -50,7 +51,9 @@ func TestSQSPropagatesTheError(t *testing.T) {
 	boom := errors.New("throttled")
 	s := &SQS{id: "sqs", queueURL: "q", api: &fakeSQS{err: boom}}
 
-	require.ErrorIs(t, s.Send(context.Background(), news.NewEvent("s", "S", news.Article{ID: "x"})), boom)
+	enc, err := news.EncodeEvent(news.NewEvent("s", "S", news.Article{ID: "x"}))
+	require.NoError(t, err)
+	require.ErrorIs(t, s.Send(context.Background(), enc), boom)
 }
 
 type fakeSNS struct {
@@ -72,7 +75,9 @@ func TestSNSPublishesTheEventAsJSON(t *testing.T) {
 	api := &fakeSNS{}
 	s := &SNS{id: "sns", topicARN: "arn:aws:sns:::topic", api: api}
 
-	require.NoError(t, s.Send(context.Background(), news.NewEvent("thehindu", "The Hindu", news.Article{ID: "abc"})))
+	enc, err := news.EncodeEvent(news.NewEvent("thehindu", "The Hindu", news.Article{ID: "abc"}))
+	require.NoError(t, err)
+	require.NoError(t, s.Send(context.Background(), enc))
 
 	require.Equal(t, "arn:aws:sns:::topic", aws.ToString(api.input.TopicArn))
 	require.Contains(t, aws.ToString(api.input.Message), `"id":"abc"`)
@@ -85,5 +90,7 @@ func TestSNSPropagatesTheError(t *testing.T) {
 	boom := errors.New("no such topic")
 	s := &SNS{id: "sns", topicARN: "arn", api: &fakeSNS{err: boom}}
 
-	require.ErrorIs(t, s.Send(context.Background(), news.NewEvent("s", "S", news.Article{ID: "x"})), boom)
+	enc, err := news.EncodeEvent(news.NewEvent("s", "S", news.Article{ID: "x"}))
+	require.NoError(t, err)
+	require.ErrorIs(t, s.Send(context.Background(), enc), boom)
 }
