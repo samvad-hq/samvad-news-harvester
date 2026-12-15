@@ -168,20 +168,26 @@ func TestLoadFileRejects(t *testing.T) {
 func TestLoadFileRejectsABadProxyURLWithoutLeakingItsPassword(t *testing.T) {
 	t.Parallel()
 
-	path := writeSources(t, `
+	for _, proxyURL := range []string{
+		"http://user:hunter2@",
+		"http://user:hunter2@proxy.internal:badport",
+		"http://user:hunter2@bad host/",
+	} {
+		path := writeSources(t, `
 sources:
   - id: x
     name: X
     type: news_sitemap
     url: https://x.example/s.xml
-    proxy: "http://user:hunter2@"
+    proxy: "`+proxyURL+`"
     headers:
       user_agent: a
 `)
 
-	_, err := source.LoadFile(path)
-	require.Error(t, err)
-	require.NotContains(t, err.Error(), "hunter2")
+		_, err := source.LoadFile(path)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "hunter2")
+	}
 }
 
 func TestHeadersMapSkipsEmptyValues(t *testing.T) {

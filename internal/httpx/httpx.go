@@ -131,7 +131,13 @@ func WithProxy(rawURL string) Option {
 
 		u, err := url.Parse(rawURL)
 		if err != nil {
-			return fmt.Errorf("httpx: parse proxy url: %w", err)
+			// Unwrap *url.Error rather than wrapping it directly because
+			// (*url.Error).Error includes the raw URL with any user:pass.
+			var uerr *url.Error
+			if errors.As(err, &uerr) {
+				return fmt.Errorf("httpx: parse proxy url: %w", uerr.Err)
+			}
+			return errors.New("httpx: parse proxy url: invalid url")
 		}
 		if u.Scheme == "" || u.Host == "" {
 			return fmt.Errorf("httpx: proxy url %q must include a scheme and host", stripUserinfo(u))

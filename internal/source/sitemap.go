@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/samvad-hq/samvad-news-harvester/internal/httpx"
 	"github.com/samvad-hq/samvad-news-harvester/internal/news"
+	"golang.org/x/net/publicsuffix"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -248,7 +250,7 @@ func (s *Sitemap) collectIndex(
 
 	for _, child := range children {
 		childHost := hostname(child.Loc)
-		if indexHost != "" && childHost != "" && !sameRegistrableHost(indexHost, childHost) {
+		if indexHost != "" && (childHost == "" || !sameRegistrableHost(indexHost, childHost)) {
 			s.log.WarnContext(ctx, "skipping sitemap index child on a different host than the index",
 				"source", state.src.ID, "index_host", indexHost, "child_host", childHost, "child", child.Loc)
 			mismatched++
@@ -544,29 +546,21 @@ func hostname(rawURL string) string {
 	return u.Hostname()
 }
 
-var shortSecondLevelLabels = map[string]bool{
-	"co": true, "com": true, "org": true, "net": true, "gov": true, "ac": true, "edu": true,
-}
-
-func registrableSuffix(host string) string {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	labels := strings.Split(host, ".")
-	if len(labels) < 2 {
-		return host
-	}
-
-	n := 2
-	if len(labels) >= 3 {
-		secondLast := labels[len(labels)-2]
-		lastLabel := labels[len(labels)-1]
-		if shortSecondLevelLabels[secondLast] && len(lastLabel) <= 3 {
-			n = 3
-		}
-	}
-
-	return strings.Join(labels[len(labels)-n:], ".")
-}
-
 func sameRegistrableHost(a, b string) bool {
-	return registrableSuffix(a) == registrableSuffix(b)
+	a = strings.ToLower(strings.TrimSuffix(a, "."))
+	b = strings.ToLower(strings.TrimSuffix(b, "."))
+	if a == "" || b == "" {
+		return false
+	}
+
+	if ipA, ipB := net.ParseIP(a), net.ParseIP(b); ipA != nil || ipB != nil {
+		return ipA != nil && ipB != nil && ipA.Equal(ipB)
+	}
+
+	suffixA, errA := publicsuffix.EffectiveTLDPlusOne(a)
+	suffixB, errB := publicsuffix.EffectiveTLDPlusOne(b)
+	if errA != nil || errB != nil {
+		return a == b
+	}
+	return suffixA == suffixB
 }

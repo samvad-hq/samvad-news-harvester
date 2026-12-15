@@ -55,9 +55,15 @@ func TestProxyCacheRejectsBadProxy(t *testing.T) {
 func TestWithProxyRejectsABadProxyURLWithoutLeakingItsPassword(t *testing.T) {
 	t.Parallel()
 
-	_, err := httpx.New(time.Second, httpx.WithProxy("http://user:hunter2@"))
-	require.Error(t, err)
-	require.NotContains(t, err.Error(), "hunter2")
+	for _, raw := range []string{
+		"http://user:hunter2@",
+		"http://user:hunter2@proxy.internal:badport",
+		"http://user:hunter2@bad host/",
+	} {
+		_, err := httpx.New(time.Second, httpx.WithProxy(raw))
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "hunter2")
+	}
 }
 
 func TestProxyCacheIsSafeForConcurrentUse(t *testing.T) {

@@ -131,8 +131,12 @@ func validateHTTPURL(field, raw string) error {
 
 	u, err := url.Parse(raw)
 	if err != nil {
-		// raw is omitted because proxy URLs can carry basic-auth credentials.
-		return fmt.Errorf("%s is not a url: %w", field, err)
+		// Unwrap *url.Error so proxy user:pass credentials never leak via e.URL.
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			return fmt.Errorf("%s is not a valid url: %w", field, uerr.Err)
+		}
+		return fmt.Errorf("%s is not a valid url", field)
 	}
 
 	if u.Scheme != "http" && u.Scheme != "https" {

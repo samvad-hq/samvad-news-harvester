@@ -434,6 +434,8 @@ func (h *Harvester) deliverSliceBatched(ctx context.Context, src source.Config, 
 func (h *Harvester) deliverStreamed(ctx context.Context, src source.Config, fresh []news.Article, se streamEnricher, batchCap int) pipelineOutcome {
 	workerCount := min(h.deps.ArticleConcurrency, len(fresh))
 	enrichedCh := make(chan news.Article, max(batchCap*2, workerCount*2))
+	streamCtx, stopStream := context.WithCancel(ctx)
+	defer stopStream()
 
 	var outcome pipelineOutcome
 	var pipeline errgroup.Group
@@ -445,24 +447,26 @@ func (h *Harvester) deliverStreamed(ctx context.Context, src source.Config, fres
 		eg.SetLimit(workerCount)
 
 		for _, art := range fresh {
-			if ctx.Err() != nil {
+			if streamCtx.Err() != nil {
 				break
 			}
 			eg.Go(func() error {
-				enriched := se.EnrichOne(ctx, src, art)
+				enriched := se.EnrichOne(streamCtx, src, art)
 				h.deps.Metrics.AddArticles(src.ID, "enriched", 1)
 				select {
 				case enrichedCh <- enriched:
-				case <-ctx.Done():
+				case <-streamCtx.Done():
 				}
 				return nil
 			})
 		}
-		_ = eg.Wait()
+		_ = eg.Wait() // EnrichOne workers record no returned error; cancellation flows through streamCtx.
 		return nil
 	})
 
 	pipeline.Go(func() error {
+		defer stopStream()
+
 		batch := make([]news.Article, 0, batchCap)
 		for {
 			first, ok := <-enrichedCh
@@ -471,6 +475,7 @@ func (h *Harvester) deliverStreamed(ctx context.Context, src source.Config, fres
 			}
 			if ctx.Err() != nil {
 				outcome.aborted = true
+				stopStream()
 				break
 			}
 
@@ -485,13 +490,14 @@ func (h *Harvester) deliverStreamed(ctx context.Context, src source.Config, fres
 			}
 			if res.commitErr != nil {
 				outcome.commitErr = res.commitErr
+				stopStream()
 				break
 			}
 		}
 		return nil
 	})
 
-	_ = pipeline.Wait()
+	_ = pipeline.Wait() // Producer and consumer record failures on outcome directly.
 	return outcome
 }
 
@@ -529,6 +535,7 @@ func (h *Harvester) deliverAndCommitBatch(ctx context.Context, src source.Config
 	}
 
 	results := h.deps.Sinks.SendBatch(ctx, encs)
+
 	now := h.deps.Clock()
 	commitBatch := state.CommitBatch{
 		SeenIDs: make([]string, 0, len(encs)),
@@ -571,6 +578,7 @@ func (h *Harvester) deliverAndCommitBatch(ctx context.Context, src source.Config
 	}
 
 	h.deps.Metrics.AddArticles(src.ID, "delivered", out.delivered)
+
 	if len(commitBatch.SeenIDs) == 0 && len(commitBatch.FailedEntries) == 0 {
 		return out
 	}

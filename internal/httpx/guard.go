@@ -167,10 +167,14 @@ type dnsCacheEntry struct {
 type urlGuard struct {
 	mu      sync.Mutex
 	entries map[string]dnsCacheEntry
+	lookup  func(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
 func newURLGuard() *urlGuard {
-	return &urlGuard{entries: make(map[string]dnsCacheEntry)}
+	return &urlGuard{
+		entries: make(map[string]dnsCacheEntry),
+		lookup:  net.DefaultResolver.LookupIPAddr,
+	}
 }
 
 func (g *urlGuard) check(ctx context.Context, u *url.URL) error {
@@ -186,21 +190,27 @@ func (g *urlGuard) check(ctx context.Context, u *url.URL) error {
 	now := time.Now()
 	if allowed, ok := g.cached(host, now); ok {
 		if !allowed {
-			return fmt.Errorf("httpx: refusing to request %q, which resolves only to private network addresses", host)
+			return fmt.Errorf("httpx: refusing to request %q, which resolves to private network addresses", host)
 		}
 		return nil
 	}
 
-	// Let resolution errors pass through so the request path reports them cleanly.
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return nil //nolint:nilerr
+	lookupFn := g.lookup
+	if lookupFn == nil {
+		lookupFn = net.DefaultResolver.LookupIPAddr
 	}
 
-	allowed := false
+	addrs, err := lookupFn(ctx, host)
+	if err != nil {
+		// Fail closed: an unresolvable host (e.g., proxy-only internal DNS)
+		// must never pass through an SSRF guard unchecked.
+		return fmt.Errorf("httpx: resolve %q: %w", host, err)
+	}
+
+	allowed := len(addrs) > 0
 	for _, addr := range addrs {
-		if !isPrivateNetworkAddress(addr.IP) {
-			allowed = true
+		if isPrivateNetworkAddress(addr.IP) {
+			allowed = false
 			break
 		}
 	}
@@ -208,7 +218,7 @@ func (g *urlGuard) check(ctx context.Context, u *url.URL) error {
 	g.store(host, allowed, now)
 
 	if !allowed {
-		return fmt.Errorf("httpx: refusing to request %q, which resolves only to private network addresses", host)
+		return fmt.Errorf("httpx: refusing to request %q, which resolves to private network addresses", host)
 	}
 
 	return nil

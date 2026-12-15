@@ -74,10 +74,18 @@ func (h *Harvester) runSourceLoop(ctx context.Context, sem chan struct{}, idx in
 }
 
 func (h *Harvester) crawlWithSemaphore(ctx context.Context, sem chan struct{}, src source.Config) {
+	if ctx.Err() != nil {
+		return
+	}
+
 	select {
 	case sem <- struct{}{}:
 		defer func() { <-sem }()
 	case <-ctx.Done():
+		return
+	}
+
+	if ctx.Err() != nil {
 		return
 	}
 

@@ -792,7 +792,8 @@ func TestCommitUsesWithoutCancelAndHTTPCacheOnlyAdvancesAfterCommit(t *testing.T
 
 	st2.commitErr = nil
 	require.NoError(t, h2.RunOnce(context.Background()))
-	c2, _ = st2.GetHTTPCache(context.Background(), "a")
+	c2, err = st2.GetHTTPCache(context.Background(), "a")
+	require.NoError(t, err)
 	require.NotNil(t, c2)
 	require.Equal(t, `"new"`, c2.ETag)
 	require.Equal(t, int64(42), c2.ChildLastMods["c"])
@@ -800,6 +801,116 @@ func TestCommitUsesWithoutCancelAndHTTPCacheOnlyAdvancesAfterCommit(t *testing.T
 	// Subsequent 304 NotModified response skips enrich and delivery.
 	cf.results["a"] = source.FetchResult{NotModified: true}
 	require.NoError(t, h2.RunOnce(context.Background()))
+}
+
+func TestDeliverStreamedDoesNotDeadlockOnCommitFailure(t *testing.T) {
+	t.Parallel()
+
+	st := newFakeState()
+	st.commitErr = errors.New("bolt io error")
+
+	arts := make([]news.Article, 0, 20)
+	for i := range 20 {
+		arts = append(arts, article(fmt.Sprintf("deadlock-%d", i)))
+	}
+
+	h, err := harvest.New(harvest.Deps{
+		Sources:             testSources("a"),
+		Fetchers:            map[string]harvest.Fetcher{source.TypeNewsSitemap: &fakeFetcher{articles: map[string][]news.Article{"a": arts}}},
+		Enricher:            &streamFakeEnricher{enrichOneFn: func(_ context.Context, _ source.Config, a news.Article) news.Article { return a }},
+		State:               st,
+		Sinks:               sink.NewFanout([]sink.Sink{&recordingSink{name: "out"}}, discardLogger()),
+		Log:                 discardLogger(),
+		Interval:            time.Hour,
+		SourceConcurrency:   1,
+		ArticleConcurrency:  4,
+		DeliveryConcurrency: 1,
+	})
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() { done <- h.RunOnce(context.Background()) }()
+
+	select {
+	case runErr := <-done:
+		require.ErrorContains(t, runErr, "bolt io error")
+	case <-time.After(3 * time.Second):
+		t.Fatal("deliverStreamed deadlocked when Commit failed")
+	}
+}
+
+func TestDrainOutboxRecordsDeliveredItemsWhenChunkCancelsAndClearsPendingOnDrops(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
+	st := newFakeState()
+	metrics := telemetry.NewMetrics()
+
+	makePayload := func(id string) []byte {
+		enc, err := news.EncodeEvent(news.NewEvent("src", "Src", article(id)))
+		require.NoError(t, err)
+		return enc.JSON
+	}
+
+	// Non-batch sink delivers items 0 and 2 cleanly while item 1 hits context cancellation.
+	st.outbox[state.OutboxKey{ArticleID: "d0", SinkID: "out"}] = state.OutboxEntry{
+		ArticleID: "d0", SinkID: "out", Payload: makePayload("d0"),
+		NextAttemptAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour),
+	}
+	st.outbox[state.OutboxKey{ArticleID: "d1", SinkID: "out"}] = state.OutboxEntry{
+		ArticleID: "d1", SinkID: "out", Payload: makePayload("d1"),
+		NextAttemptAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour),
+	}
+	st.outbox[state.OutboxKey{ArticleID: "d2", SinkID: "out"}] = state.OutboxEntry{
+		ArticleID: "d2", SinkID: "out", Payload: makePayload("d2"),
+		NextAttemptAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	out := &recordingSink{
+		name: "out",
+		onSend: func(_ context.Context, enc news.EncodedEvent) error {
+			if enc.Event.Article.ID == "d1" {
+				cancel()
+				return context.Canceled
+			}
+			return nil
+		},
+	}
+
+	h, err := harvest.New(harvest.Deps{
+		Sources:             testSources("src"),
+		Fetchers:            map[string]harvest.Fetcher{source.TypeNewsSitemap: &fakeFetcher{}},
+		Enricher:            &fakeEnricher{},
+		State:               st,
+		Sinks:               sink.NewFanout([]sink.Sink{out}, discardLogger()),
+		Metrics:             metrics,
+		Log:                 discardLogger(),
+		Clock:               func() time.Time { return now },
+		Interval:            time.Hour,
+		SourceConcurrency:   1,
+		DeliveryConcurrency: 1,
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, h.DrainOutbox(ctx))
+	// d0 and d2 succeeded and must be removed from outbox; only d1 stays queued.
+	require.Equal(t, 1, st.outboxLen())
+	_, stillQueued := st.outbox[state.OutboxKey{ArticleID: "d1", SinkID: "out"}]
+	require.True(t, stillQueued)
+
+	// Force d1 expired so dropping all remaining due items sets pending gauge to 0.
+	metrics.SetOutboxPending("out", 5)
+	st.outbox[state.OutboxKey{ArticleID: "d1", SinkID: "out"}] = state.OutboxEntry{
+		ArticleID: "d1", SinkID: "out", Payload: makePayload("d1"),
+		NextAttemptAt: now.Add(-time.Minute), ExpiresAt: now.Add(-time.Second),
+	}
+	require.NoError(t, h.DrainOutbox(context.Background()))
+	require.Zero(t, st.outboxLen())
+
+	var prom bytes.Buffer
+	require.NoError(t, metrics.WritePrometheus(&prom))
+	require.Contains(t, prom.String(), `harvester_outbox_pending{sink="out"} 0`)
 }
 
 func TestPerSourceSchedulerRunsFastSourceWithoutHeadOfLineBlocking(t *testing.T) {

@@ -44,6 +44,9 @@ func (h *Harvester) DrainOutbox(ctx context.Context) error {
 
 	for _, entry := range due {
 		key := state.OutboxKey{ArticleID: entry.ArticleID, SinkID: entry.SinkID}
+		if _, seen := rescheduledBySink[entry.SinkID]; !seen {
+			rescheduledBySink[entry.SinkID] = 0
+		}
 
 		if reason, drop := h.shouldDropOutbox(entry, now); drop {
 			upd.Drop = append(upd.Drop, key)
@@ -145,6 +148,7 @@ func (h *Harvester) drainSinkGroup(
 
 		chunkOK := 0
 		chunkFailed := 0
+		canceled := false
 		for i, itemErr := range errs {
 			entry := chunk[i].entry
 			key := state.OutboxKey{ArticleID: entry.ArticleID, SinkID: sinkID}
@@ -156,7 +160,8 @@ func (h *Harvester) drainSinkGroup(
 				continue
 			}
 			if ctx.Err() != nil && (errors.Is(itemErr, context.Canceled) || errors.Is(itemErr, context.DeadlineExceeded)) {
-				return
+				canceled = true
+				continue
 			}
 
 			chunkFailed++
@@ -183,6 +188,9 @@ func (h *Harvester) drainSinkGroup(
 			}
 			upd.Reschedule = append(upd.Reschedule, entry)
 			rescheduledBySink[sinkID]++
+		}
+		if canceled {
+			return
 		}
 
 		if chunkOK > 0 {
