@@ -30,27 +30,28 @@ answer is per publisher, not global.
 
 ---
 
-## Delivery is at-least-once
+## Delivery is at-least-once (per sink in V2)
 
-**Decision.** An article is recorded as seen only once *every* enabled
-sink has accepted it. A partial failure redelivers the event to all sinks
-on the next crawl, including the ones that already received it.
+**Decision.** An article is recorded as `seen` once delivery has been
+attempted across sinks, while only the `(article_id, sink_id)` pairs that
+rejected it are queued into the persistent `outbox` inside the same state
+commit (`CommitBatch`).
 
-**Why.** The alternative that was in place before — marking an article
-delivered when *any* sink accepted it — silently and permanently lost the
-article for every sink that was down at that moment. Not on the next
-crawl; ever. A duplicate is a cost the consumer can absorb by keying on
-`article.id`, which is stable across redeliveries. A missing article is
-not recoverable by anyone.
+**Why.** In `v0.2.0`, marking an article `seen` only when *every* sink
+accepted prevented silent loss on the failing sink, but forced every
+healthy sink to receive a duplicate on the next crawl — and lost the event if
+the article rotated off the publisher's sitemap before the failing sink
+recovered. A failure-only per-sink outbox eliminates healthy-sink duplicates
+during partial outages while retaining event payloads until delivery
+succeeds or `OUTBOX_MAX_AGE` / `OUTBOX_MAX_ATTEMPTS` expires.
 
-**What it costs.** Consumers must deduplicate. This is stated in the
-README rather than left implicit, because a consumer that assumes
-exactly-once will be wrong in production and not in testing.
+**What it costs.** Consumers must still deduplicate on `article.id`. Running
+with `STATE_BACKEND=none`, losing the database, or crashing before
+`State.Commit` persists still replays the event, so at-least-once stays the
+explicit contract.
 
-**Revisit when.** An outbox exists — per-sink delivery state, so a replay
-goes only to the sinks that actually missed the event. That removes the
-duplicate without reintroducing the loss, and is the reason at-least-once
-is a default rather than a destination.
+**Revisit when.** Downstream sinks ever require strict external transactional
+outbox guarantees across independent databases rather than per-sink retry.
 
 ---
 
@@ -88,7 +89,7 @@ implementations, where a consumer needs a seam to substitute a fake in a
 test, or where a shared algorithm needs a generic constraint. Everything
 else is a concrete type with exported methods. Interfaces are declared at
 their consumer, hold one or two methods, and constructors return concrete
-types. There are seven in the service; the inventory and the reason for
+types. There are thirteen in the service; the inventory and the reason for
 each is in [architecture.md](architecture.md#interface-inventory).
 
 **Why.** The previous codebase had four files named `interfaces.go`, and
@@ -103,8 +104,9 @@ rather than implementing an exported contract from outside it. Go requires
 recompilation for that anyway, so nothing is actually lost.
 
 **Revisit when.** A second implementation of something concrete appears
-for a real reason. That is what happened to the dedupe store, which now
-has three.
+for a real reason. That is what happened to the state store (`None`, `Bolt`,
+`Redis`), batch sinks (`SQS`, `SNS`, batch `HTTP`), and optional streaming
+capabilities (`cachedFetcher`, `streamEnricher`).
 
 ---
 
@@ -141,10 +143,10 @@ rather than from this code.
 
 ---
 
-## `-once` exits non-zero only when every source failed
+## `-once` exits non-zero only when every enabled source failed
 
 **Decision.** A partial failure exits 0. Only a crawl in which every
-configured source failed exits non-zero. Errors are logged either way;
+enabled source failed exits non-zero. Errors are logged either way;
 only the exit code is conditional.
 
 **Why.** Three of the 26 configured sources answer 403 by design and need
@@ -183,9 +185,9 @@ non-standard TLS stack.
 
 ## Redis is for durability, not for scale
 
-**Decision.** `DEDUPE_BACKEND=redis` stores delivered IDs in Redis instead
-of a local bbolt file. Running more than one harvester process is not a
-supported configuration.
+**Decision.** `STATE_BACKEND=redis` stores `seen` digests, `outbox` retries,
+and `http_cache` validators in Redis instead of a local bbolt file. Running
+more than one harvester process against one Redis is not supported.
 
 **Why.** Container platforms with an ephemeral filesystem lose the bbolt
 file on every redeploy, and the next crawl then republishes every article.
@@ -205,16 +207,87 @@ change.
 
 ---
 
-## No retry, no outbox, no metrics — yet
+## Conditional GET, metrics, and outbox graduated — what stays out
 
-**Decision.** A failed fetch, scrape or delivery is not retried within a
-crawl. There is no per-sink delivery state and no metrics endpoint.
+**Decision.** V2 delivers the three deferrals listed in v0.2.0 (`304` HTTP
+caching plus child `<lastmod>` skipping, loopback `/healthz` + `/readyz` +
+`/metrics`, and the failure-only per-sink outbox). Distributed coordination
+locks, an in-memory hot `seen` cache, and timer-goroutine micro-batchers stay
+absent.
 
-**Why.** The next scheduled crawl is the retry, and for a service polling
-sitemaps every fifteen minutes that is usually soon enough. Each of these
-is real work with its own design, and shipping them half-done inside a
-rewrite would have made the rewrite unreviewable.
+**Why.** Benchmark and architectural review showed an in-memory hot `seen`
+cache adds a second source of truth without beating single-tx `Bolt.Unseen`
+and pipelined `Redis.Unseen` (`MGET`), while non-blocking channel coalescing
+achieves `SendMessageBatch`/`PublishBatch` grouping without a background
+timer goroutine per crawl. Moving Bolt expiry cleanup onto an explicit
+background ticker (`RunCleanup`) removed write locks from the read path.
 
-**Revisit when.** Now, in order: conditional GET and `<lastmod>` skipping
-first, since `httpx.Response` already carries the validators; then
-metrics; then the outbox.
+**What it costs.** Single-instance topology remains the supported deployment
+model, and slow-trickle streams with only 1 article queued at a time
+deliver immediately as a 1-item batch rather than waiting for a timer window.
+
+**Revisit when.** Telemetry shows outbox or Redis read latency becoming a
+bottleneck or active-active multi-replica harvesting becomes a goal.
+
+---
+
+## Streaming `<head>` tokenization replaces `goquery`
+
+**Decision.** Article enrichment streams from bounded HTTP bodies through
+`golang.org/x/net/html` (`EnrichOne`) and stops reading as soon as `</head>`
+or `<body>` opens, dropping `goquery` and `cascadia`.
+
+**Why.** `v0.2.0` buffered up to `1 MiB` and constructed a full DOM tree
+to answer `<title>` and `<meta>` selectors. Stopping at the head boundary on
+a 500 KB HTML document cuts parse cost from `6.95 ms` / `4.09 MB` (`66,163`
+allocations) to `3.33 µs` / `5.0 KB` (`29` allocations) and shrinks `go.mod`
+from 232 to 228 modules.
+
+**What it costs.** Any metadata placed inside `<body>` instead of `<head>` is
+ignored — consistent with HTML, Open Graph, and Twitter Card conventions.
+
+**Revisit when.** A publisher relies exclusively on body markup (e.g.
+JSON-LD emitted at the bottom of `<body>`).
+
+---
+
+## Stage HTTP cache validators behind durable commits
+
+**Decision.** Conditional `ETag`, `Last-Modified`, and child `<lastmod>`
+timestamps are staged in memory during `FetchCached` and saved via
+`PutHTTPCache` only after `CommitBatch` (`outbox` + `seen`) finishes cleanly
+without cancellation. Inside Redis `Commit`, `outbox` writes precede `seen`
+marks inside `TxPipeline` using `context.WithoutCancel` up to
+`SHUTDOWN_TIMEOUT`.
+
+**Why.** Advancing `http_cache` before persisting `seen` and `outbox` would
+cause the next crawl to get `304 Not Modified` (or `<lastmod>` skips) and
+silently skip articles whose delivery state was lost on a crash or SIGTERM.
+
+**What it costs.** A crash or forced SIGTERM between delivery and commit
+leaves the cache unadvanced, risking one redundant uncached fetch rather
+than silent article loss.
+
+**Revisit when.** Never without transactional span across external HTTP
+sinks — this invariant enforces at-least-once safety.
+
+---
+
+## `v0.2.0` vs V2 Comparison Scorecard
+
+Measured on Apple M1 (`darwin/arm64`), Go `1.25.14`, comparing tagged
+commit `2802f55` (`v0.2.0`) against `HEAD` (`v2.0.0`):
+
+| Metric | `v0.2.0` (`2802f55`) | V2 (`HEAD`) | Change / Notes |
+|---|---|---|---|
+| **500 KB HTML `<head>` parse** (`BenchmarkParseHeadMeta500KBBody`) | `6,949,687 ns/op` / `4,091,413 B/op` / `66,163 allocs` | `3,334 ns/op` / `5,048 B/op` / `29 allocs` | **~2,084x faster**, **~810x less heap** (stops at `</head>`) |
+| **274 KB sitemap XML decode** (`hindustantimes.xml`) | `3,804,987 ns/op` (`1,257,046 B/op`, after 8 MiB `[]byte` buffer + double parse) | `3,774,280 ns/op` (`1,263,243 B/op`, single-pass streaming `io.Reader`) | Removes 8 MiB upfront HTTP buffer + root double-parse; adds `.xml.gz` + `304` + `<lastmod>` skip |
+| **100-article crawl pipeline** (`BenchmarkRunOnceStreamed100Articles`) | — | `155,651 ns/op` (`124,860 B/op`, `839` allocs) | Zero stage barrier between `EnrichOne` and coalesced `BatchSink` |
+| **Canonical URL + Event encode** | — | `1,000 ns/op` (`CanonicalURL`), `1,085 ns/op` (`EncodeEvent`) | Single JSON marshal across all sinks (`schema_version: 2`) |
+| **`-race` statement coverage** | `79.2%` | `81.9%` | `+2.7%` overall across expanded concurrency/outbox tests |
+| **`go.mod` module count** | `232` | `228` | `-4` modules (`goquery` + `cascadia` removed) |
+| **Static `CGO_ENABLED=0` binary** | `27M` | `28M` | `+1M` (adds SQS/SNS batching, `/healthz`/`/readyz`/`/metrics`, outbox + HTTP cache) |
+| **`golangci-lint run`** | `0` issues | `0` issues | Strict linter parity with zero new suppressions |
+| **Slow-source isolation** | Global blocking `RunOnce` tick | Independent staggered per-source loops | No cross-source HOL blocking |
+| **Partial sink failure recovery** | Unmarked whole-fanout redelivery | Healthy sinks clean; failure-only outbox | Eliminates healthy-sink duplicates + survives sitemap rotation |
+| **SQS / SNS delivery** | 1 RPC per article; required static keys | `SendMessageBatch` / `PublishBatch` (10 / 220 KiB) + IAM default creds | Up to 10x RPC reduction; IRSA/role native |
