@@ -88,7 +88,7 @@ func TestGetRefusesARedirectToAPrivateAddress(t *testing.T) {
 
 	cfg := clientConfig{maxBody: DefaultMaxBodyBytes}
 	dialer := guardedDialer(cfg)
-	guardedTransport := &http.Transport{DialContext: dialer.DialContext}
+	guardedTransport := &http.Transport{DialContext: dialer.dialContext}
 
 	const outerURL = "http://outer.invalid/redirect"
 	c := &Client{

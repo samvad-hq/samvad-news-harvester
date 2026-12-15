@@ -54,3 +54,24 @@ func TestHostLimiterAllowsUnparseableURLThrough(t *testing.T) {
 	lim := httpx.NewHostLimiter(rate.Limit(20), 1)
 	require.NoError(t, lim.Wait(context.Background(), "::not a url"))
 }
+
+func TestHostLimiterCooldownAndIdleSweep(t *testing.T) {
+	t.Parallel()
+
+	lim := httpx.NewHostLimiter(rate.Limit(100), 1)
+	lim.Cooldown("a.example", 40*time.Millisecond)
+
+	start := time.Now()
+	require.NoError(t, lim.WaitHost(t.Context(), "a.example", 0))
+	require.GreaterOrEqual(t, time.Since(start), 30*time.Millisecond)
+
+	// Per-host rate override slows b.example down below the default 100 RPS.
+	require.NoError(t, lim.WaitHost(t.Context(), "b.example", 20))
+	startOverride := time.Now()
+	require.NoError(t, lim.WaitHost(t.Context(), "b.example", 20))
+	require.GreaterOrEqual(t, time.Since(startOverride), 30*time.Millisecond)
+
+	// Negative or zero maxIdle removes all tracked hosts.
+	removed := lim.SweepIdle(0)
+	require.Equal(t, 2, removed)
+}

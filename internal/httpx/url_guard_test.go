@@ -84,3 +84,26 @@ func TestGetWithProxyAndPrivateNetworksAllowedSkipsTheURLLevelGuard(t *testing.T
 	require.NoError(t, err, "opting out must skip the URL-level guard, not just the dial-level one")
 	require.Equal(t, http.StatusOK, resp.Status)
 }
+
+func TestGetWithProxyRefusesARedirectToAPrivateAddress(t *testing.T) {
+	t.Parallel()
+
+	// Simulated proxy returns a 302 pointing to cloud metadata; CheckRedirect
+	// must run guardURL on the redirect target before issuing the next hop.
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host == "public.example" {
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+			return
+		}
+		t.Errorf("proxied redirect reached private target %s", r.URL.String())
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxy.Close()
+
+	c, err := httpx.New(5*time.Second, httpx.WithProxy(proxy.URL))
+	require.NoError(t, err)
+
+	_, err = c.Get(t.Context(), "http://public.example/start", nil)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "private network")
+}

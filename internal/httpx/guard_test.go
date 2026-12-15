@@ -36,6 +36,9 @@ func TestIsPrivateNetworkAddress(t *testing.T) {
 		{"IPv6 multicast", "ff02::1", true},
 		{"limited broadcast", "255.255.255.255", true},
 		{"cloud metadata address", "169.254.169.254", true},
+		{"IPv4-mapped IPv6 loopback", "::ffff:127.0.0.1", true},
+		{"IPv4-mapped IPv6 metadata", "::ffff:169.254.169.254", true},
+		{"IPv4-mapped IPv6 CGNAT", "::ffff:100.64.0.1", true},
 
 		{"public IPv4", "8.8.8.8", false},
 		{"public IPv4, different range", "93.184.216.34", false},
