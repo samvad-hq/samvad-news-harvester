@@ -298,6 +298,22 @@ add a config block next to `HTTPConfig`/`SQSConfig` in
 `internal/sink/build.go`. Five implementations (`log`, `http`, `aws-sqs`,
 `aws-sns`, `gcp-pubsub`) are selected at runtime from configuration.
 
+## `v0.2.0` vs V2 comparison
+
+Measured on Apple M1 (`darwin/arm64`), Go `1.25.14`, comparing `v0.2.0`
+(`2802f55`) against V2 (`0797a24`) — see
+[docs/decisions.md](docs/decisions.md#v020-vs-v2-comparison-scorecard) for
+full benchmark methodology and `govulncheck` notes:
+
+| Area | `v0.2.0` | V2 |
+|---|---|---|
+| **500 KB `<head>` HTML parse** | `6.95 ms` / `4.09 MB` / `66,163` allocs (`goquery`) | `3.33 µs` / `5.05 KB` / `29` allocs (**~2,087x faster**, **~810x less heap**) |
+| **Sitemap fetch & XML decode** | Buffers up to 8 MiB, double-parses XML, no `304` or `<lastmod>` skip | Streaming single-pass XML + `.xml.gz`, `304` GET, concurrent index + `<lastmod>` skip |
+| **Scheduler & pipeline** | Global `RunOnce` tick; `Enrich` barrier blocks delivery | Staggered per-source schedulers; streaming `EnrichOne` into coalesced batches |
+| **State & partial failure recovery** | Unmarked replay to every sink; Bolt read-path cleanup | Unified `state` (`seen` + failure-only `outbox` + `http_cache`); background Bolt sweep |
+| **Sinks & wire cost** | Marshal per sink; 1 RPC per article on SQS/SNS | Single `EncodedEvent` marshal; SQS/SNS 10-item batching + IAM default creds; optional HTTP batch |
+| **Test coverage / binary / deps** | `79.2%` `-race` / `27M` binary / `232` modules | `82.4%` `-race` / `28M` binary / `228` modules (`0` lint issues) |
+
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md) — streaming pipeline stages,

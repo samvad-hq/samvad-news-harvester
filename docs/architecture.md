@@ -31,10 +31,11 @@ the stored `ChildLastMods` map. Individual `<urlset>` documents are capped at
 5000 entries (`maxURLsPerSitemap`) and stop reading the HTTP stream as soon as
 the cap is reached.
 
-Index children on unrelated hosts (`!sameRegistrableHost`) are skipped rather
-than followed. Validators (`ETag`, `Last-Modified`, and `ChildLastMods`) are
-staged in memory and written back via `PutHTTPCache` only after downstream state
-commits succeed.
+Index children on unrelated hosts (`!sameRegistrableHost`, evaluated using
+`publicsuffix.EffectiveTLDPlusOne` with exact IP comparison and empty-host
+rejection) are skipped rather than followed. Validators (`ETag`,
+`Last-Modified`, and `ChildLastMods`) are staged in memory and written back via
+`PutHTTPCache` only after downstream state commits succeed.
 
 **SSRF guard.** Both sitemap fetches and enrichment scrapes use `httpx.Client`,
 which rejects loopback, link-local, unique-local, RFC1918-private, CGNAT
@@ -42,11 +43,13 @@ which rejects loopback, link-local, unique-local, RFC1918-private, CGNAT
 clients resolve DNS once inside `singleResolutionDialer` (`dialConnector`) and
 connect directly to a validated IP with a `net.Dialer.Control` backstop, so
 redirects re-enter the check on every connection without duplicate DNS
-round trips. Proxied sources run URL-level DNS validation both before dispatch
-and inside `CheckRedirect` (backed by a short-TTL resolved host cache), with
-explicit operator `proxy` addresses exempted from blocking publisher targets.
-Private network opt-out (`httpx.WithPrivateNetworksAllowed`) is used solely in
-`httptest` unit/CLI tests.
+round trips. Proxied sources run URL-level DNS validation (`urlGuard`) both
+before dispatch and inside `CheckRedirect` (backed by a short-TTL resolved host
+cache), failing closed on DNS resolution errors and rejecting responses that
+include any private IP alongside public ones. Explicit operator `proxy`
+addresses remain exempted for the tunnel connection itself, while private
+network opt-out (`httpx.WithPrivateNetworksAllowed`) is used solely in
+`httptest` unit and CLI tests.
 
 ### 2. Identify
 
@@ -165,7 +168,7 @@ consumer or shared constraint site rather than collected into central files:
 | `sink.Sink` | Implemented by `Log`, `HTTP`, `SQS`, `SNS`, and `PubSub` selected dynamically from `configs/sinks.yaml`. |
 | `sink.BatchSink` | Optional extension (`SendBatch`) implemented by `SQS` (`SendMessageBatch`), `SNS` (`PublishBatch`), and `HTTP` (JSON array `Batch` mode). |
 
-**Eight consumer-declared seams (test seams & optional capabilities):**
+**Ten consumer-declared seams (test seams & optional capabilities):**
 
 | Interface | Declared in | Production implementations |
 |---|---|---|

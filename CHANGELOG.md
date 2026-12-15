@@ -79,8 +79,12 @@ breaking cleanups**: `DEDUPE_*` env vars moved to `STATE_*`, Bolt uses a
 - **Double gzip decompression bug** (`internal/source`, `internal/httpx`)
   exposing `StreamResponse.Uncompressed` so `.xml.gz` served with
   `Content-Encoding: gzip` is not gunzipped twice.
-- **Proxied redirect SSRF enforcement** (`internal/httpx`) explicitly
-  re-running `guardURL` inside `CheckRedirect` for proxied clients.
+- **Proxied redirect SSRF enforcement & fail-closed DNS** (`internal/httpx`)
+  re-running `urlGuard` inside `CheckRedirect`, failing closed on DNS lookup
+  errors, and rejecting responses with mixed public and private IPs.
+- **Public-suffix sitemap index scoping** (`internal/source`) replacing the
+  suffix heuristic with `publicsuffix.EffectiveTLDPlusOne`, exact IP checks,
+  and empty-host rejection in `sameRegistrableHost`.
 - **Intra-source stage barrier** removed between `EnrichOne` and `Deliver`
   so fast publisher articles flow immediately into delivery while slow hosts
   are still scraping.
@@ -88,8 +92,9 @@ breaking cleanups**: `DEDUPE_*` env vars moved to `STATE_*`, Bolt uses a
 ### Security
 
 - **Hardened failure & secret handling** in SQS/SNS config validation,
-  opaque `/readyz` error bodies, loopback default bind for `ADMIN_ADDR`,
-  and static `gosec` + `govulncheck` verification.
+  `*url.Error` unwrapping on invalid proxy/source URLs, opaque `/readyz`
+  error bodies, loopback default bind for `ADMIN_ADDR`, and static `gosec`
+  plus `govulncheck` verification.
 
 ### Removed
 

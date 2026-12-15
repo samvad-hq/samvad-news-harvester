@@ -49,13 +49,16 @@ attack.
   and unspecified addresses. Direct connections resolve DNS once inside a
   validated dialer, so redirects re-enter the check on every dialed IP
   with no TOCTOU gap. Proxied clients run an additional URL-level check
-  both before issuing requests and inside `CheckRedirect`. A sitemap
-  index child on an unrelated host is skipped rather than fetched.
+  both before issuing requests and inside `CheckRedirect`, failing closed on
+  DNS lookup errors and rejecting mixed public-plus-private responses.
+  Sitemap index children are scoped via `publicsuffix.EffectiveTLDPlusOne`
+  (with exact matching for IPs and empty-host rejection).
 - **Credential redaction.** Webhook URLs are redacted to scheme and host
   in every error and log line, because for Slack, Discord and Teams the
   URL path is the bearer credential. Proxy and Redis URLs are never echoed
-  in errors. Cloud credentials are reported as missing by name, never with
-  their value.
+  in errors (malformed proxy/source URLs unwrap `*url.Error` so raw
+  `user:pass` strings never appear). Cloud credentials are reported as
+  missing by name, never with their value.
 - **Admin endpoint isolation.** When enabled, the `/healthz`, `/readyz`,
   and `/metrics` server binds loopback (`127.0.0.1:8080`) by default, returns
   opaque JSON status bodies on readiness errors without internal causes,
@@ -88,3 +91,8 @@ Stated because a limit you know about is safer than one you assume away:
   your Redis instance or the filesystem holding the bbolt database (which
   stores seen IDs, cached HTTP headers, and retry event payloads in
   `outbox`) is what guards your state.
+- **Pinned toolchain advisories.** When built under `go1.25.14` (pinned to
+  match CI and `Dockerfile`), `govulncheck ./...` reports reachable
+  advisories in `go1.25.14` stdlib (`16` fixed in `go1.26.9`–`1.26.12`),
+  `golang.org/x/net@v0.55.0`, `google.golang.org/grpc@v1.82.1`, and
+  `go.opentelemetry.io/otel/trace@v1.43.0`.

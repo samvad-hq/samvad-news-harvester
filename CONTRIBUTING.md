@@ -44,10 +44,10 @@ These are enforced by review, and mostly by the linter:
 
 - **Go 1.25.** Use `any`, never `interface{}`. Use range-over-int.
 - **Interfaces are declared at their consumer**, hold one or two methods,
-  and are unexported unless the implementations are chosen at runtime.
-  There are seven in the whole service and each has a stated reason — see
-  the [interface inventory](docs/architecture.md#interface-inventory).
-  Adding an eighth needs an argument, not just a use.
+  and are unexported unless runtime polymorphism or `Deps` requires exporting
+  them. There are thirteen in the whole service, and each has a stated reason
+  — see the [interface inventory](docs/architecture.md#interface-inventory).
+  Adding a new interface needs an argument, not just a use.
 - **Constructors return concrete types**, never interfaces.
 - **Errors are returned or logged, never both.** Only `harvest.Run` logs
   an error it received.
