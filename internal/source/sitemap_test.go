@@ -530,6 +530,28 @@ func TestFetchGzippedSitemapAndCapDecompressedBomb(t *testing.T) {
 		require.Equal(t, "https://pub.example/gz-story", got[0].URL)
 	})
 
+	t.Run("xml.gz already gunzipped via Content-Encoding does not double-gunzip", func(t *testing.T) {
+		t.Parallel()
+
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		_, err := io.WriteString(gz, `<urlset><url><loc>https://pub.example/encoded-gz</loc></url></urlset>`)
+		require.NoError(t, err)
+		require.NoError(t, gz.Close())
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(buf.Bytes())
+		}))
+		defer srv.Close()
+
+		got, err := newFetcher().Fetch(t.Context(), testSource(t, srv.URL+"/sitemap.xml.gz"))
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, "https://pub.example/encoded-gz", got[0].URL)
+	})
+
 	t.Run("oversized gzip bomb is bounded", func(t *testing.T) {
 		t.Parallel()
 

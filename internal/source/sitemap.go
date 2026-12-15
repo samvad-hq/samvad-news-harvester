@@ -363,7 +363,10 @@ func (s *Sitemap) fetchAndDecode(
 		}
 
 		if sr.Status != http.StatusOK {
-			snip, _ := io.ReadAll(io.LimitReader(sr.Body, maxSnippetBytes))
+			snip, readErr := io.ReadAll(io.LimitReader(sr.Body, maxSnippetBytes))
+			if readErr != nil {
+				snip = nil
+			}
 			return fmt.Errorf("source %s: %s returned status %d: %s", state.src.ID, rawURL, sr.Status, snippet(snip))
 		}
 
@@ -376,7 +379,7 @@ func (s *Sitemap) fetchAndDecode(
 		var gzCloser io.Closer
 		var limitProbe *boundedReader
 
-		if isGzipResponse(rawURL, sr.ContentType) {
+		if !sr.Uncompressed && isGzipResponse(rawURL, sr.ContentType) {
 			gz, gzErr := gzip.NewReader(sr.Body)
 			if gzErr != nil {
 				return fmt.Errorf("source %s: open gzip %s: %w", state.src.ID, rawURL, gzErr)

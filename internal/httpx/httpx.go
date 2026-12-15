@@ -64,6 +64,7 @@ type StreamResponse struct {
 	ETag         string
 	LastModified string
 	ContentType  string
+	Uncompressed bool
 	RetryAfter   time.Duration
 	truncated    *atomic.Bool
 }
@@ -258,6 +259,7 @@ func (c *Client) Stream(ctx context.Context, rawURL string, opts RequestOptions,
 		ETag:         resp.Header.Get("ETag"),
 		LastModified: resp.Header.Get("Last-Modified"),
 		ContentType:  resp.Header.Get("Content-Type"),
+		Uncompressed: resp.Uncompressed,
 		RetryAfter:   parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 		truncated:    truncated,
 	}
