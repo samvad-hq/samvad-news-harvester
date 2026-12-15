@@ -1,29 +1,30 @@
 // Package enrich fills in the article metadata a news sitemap does not
-// carry. A <url> record has a title and a publication date but no
-// description, so the only way to obtain one is to fetch the page and read
-// its Open Graph tags.
+// carry. A <url> record has a title and a publication date but no description,
+// so each fresh article page is streamed only through its <head> element to
+// extract Open Graph, Twitter Card, and standard meta tags.
 //
-// Enrichment is best effort by design: a page that will not load leaves
-// its article with the title the sitemap already provided, which is still
-// a usable event.
+// Enrichment is best effort by design: a page that fails, returns non-HTML,
+// or omits metadata keeps the article values provided by the sitemap.
 package enrich
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
 
-	"github.com/PuerkitoBio/goquery"
 	"github.com/samvad-hq/samvad-news-harvester/internal/httpx"
 	"github.com/samvad-hq/samvad-news-harvester/internal/news"
 	"github.com/samvad-hq/samvad-news-harvester/internal/source"
+	"golang.org/x/net/html"
 	"golang.org/x/sync/errgroup"
 )
 
-// Scraper reads Open Graph metadata from article pages.
+const maxTitleBytes = 4 << 10
+
+// Scraper streams <head> metadata from article pages.
 type Scraper struct {
 	clients     *httpx.ProxyCache
 	limiter     *httpx.HostLimiter
@@ -31,25 +32,41 @@ type Scraper struct {
 	log         *slog.Logger
 }
 
-// NewScraper returns a scraper that fetches at most concurrency pages at
-// once, subject to the shared per-host limiter.
+// NewScraper returns a scraper that fetches at most concurrency pages at once,
+// paced by limiter.
 func NewScraper(clients *httpx.ProxyCache, limiter *httpx.HostLimiter, concurrency int, log *slog.Logger) *Scraper {
 	if concurrency < 1 {
 		concurrency = 1
 	}
+	if log == nil {
+		log = slog.Default()
+	}
 	return &Scraper{clients: clients, limiter: limiter, concurrency: concurrency, log: log}
 }
 
-// Enrich returns arts with metadata filled in where a page provided it.
-// The result always has the same length and order as the input: an article
-// whose page could not be read is returned unchanged.
-//
-// It takes no error because there is no failure mode worth propagating —
-// the caller would publish the articles either way.
+// EnrichOne fetches and overlays <head> metadata for a single article.
+// Unenrichable articles are returned unchanged.
+func (s *Scraper) EnrichOne(ctx context.Context, src source.Config, art news.Article) news.Article {
+	if !src.ShouldEnrich() {
+		return art
+	}
+
+	client, err := s.clients.For(src.Proxy)
+	if err != nil {
+		s.log.ErrorContext(ctx, "cannot build a client for source, skipping enrichment",
+			"source", src.ID, "error", err)
+		return art
+	}
+
+	return s.fetchOne(ctx, client, src, src.Headers.HTTPHeader(), art)
+}
+
+// Enrich overlays <head> metadata across arts concurrently while preserving
+// input length and order.
 func (s *Scraper) Enrich(ctx context.Context, src source.Config, arts []news.Article) []news.Article {
 	out := make([]news.Article, len(arts))
 	copy(out, arts)
-	if len(arts) == 0 {
+	if len(arts) == 0 || !src.ShouldEnrich() {
 		return out
 	}
 
@@ -60,12 +77,8 @@ func (s *Scraper) Enrich(ctx context.Context, src source.Config, arts []news.Art
 		return out
 	}
 
-	headers := src.Headers.Map()
+	headers := src.Headers.HTTPHeader()
 
-	// errgroup with a limit replaces the old channel pool. The old producer
-	// checked ctx.Err() and then blocked on an unbuffered send, so a
-	// cancellation landing between the two left every worker gone and the
-	// producer blocked forever.
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(s.concurrency)
 
@@ -74,66 +87,75 @@ func (s *Scraper) Enrich(ctx context.Context, src source.Config, arts []news.Art
 			break
 		}
 		g.Go(func() error {
-			// out[i] is pre-populated with the original, so a skip is safe.
-			// Each goroutine owns exactly one index, so there is no race.
-			if enriched, ok := s.fetchOne(gctx, client, src, headers, arts[i]); ok {
-				out[i] = enriched
-			}
+			// Each worker writes only to its own pre-populated slot out[i].
+			out[i] = s.fetchOne(gctx, client, src, headers, arts[i])
 			return nil
 		})
 	}
-	// The goroutines never return an error, so Wait cannot fail.
+	// Goroutines never return errors, so Wait cannot fail.
 	_ = g.Wait()
 
 	return out
 }
 
-// fetchOne reads one article page. It reports false when the article
-// should be left as it was.
 func (s *Scraper) fetchOne(
 	ctx context.Context,
 	client *httpx.Client,
 	src source.Config,
-	headers map[string]string,
+	headers http.Header,
 	art news.Article,
-) (news.Article, bool) {
-	if err := s.limiter.Wait(ctx, art.URL); err != nil {
-		return art, false // context is done
+) news.Article {
+	host := urlHostname(art.URL)
+	if s.limiter != nil {
+		if err := s.limiter.WaitHost(ctx, host, src.PerHostRPS); err != nil {
+			return art
+		}
 	}
 
-	resp, err := client.Get(ctx, art.URL, headers)
+	var meta pageMeta
+	var ok bool
+
+	err := client.Stream(ctx, art.URL, httpx.RequestOptions{Headers: headers}, func(sr *httpx.StreamResponse) error {
+		if sr.Status == http.StatusTooManyRequests && s.limiter != nil && sr.RetryAfter > 0 {
+			s.limiter.Cooldown(host, sr.RetryAfter)
+		}
+
+		if sr.Status != http.StatusOK {
+			s.log.WarnContext(ctx, "article metadata fetch returned a non-200 status",
+				"source", src.ID, "url", art.URL, "status", sr.Status)
+			return nil
+		}
+
+		if !isHTMLContentType(sr.ContentType) {
+			s.log.DebugContext(ctx, "skipping non-html article response",
+				"source", src.ID, "url", art.URL, "content_type", sr.ContentType)
+			return nil
+		}
+
+		meta = parseHeadMeta(sr.Body)
+		ok = true
+		return nil
+	})
 	if err != nil {
 		if ctx.Err() == nil {
 			s.log.WarnContext(ctx, "article metadata fetch failed",
 				"source", src.ID, "url", art.URL, "error", err)
 		}
-		return art, false
+		return art
 	}
-	if resp.Status != http.StatusOK {
-		s.log.WarnContext(ctx, "article metadata fetch returned a non-200 status",
-			"source", src.ID, "url", art.URL, "status", resp.Status)
-		return art, false
+	if !ok {
+		return art
 	}
 
-	meta, err := parseMeta(resp.Body)
-	if err != nil {
-		s.log.WarnContext(ctx, "article page could not be parsed",
-			"source", src.ID, "url", art.URL, "error", err)
-		return art, false
-	}
-
-	return apply(art, meta), true
+	return apply(art, meta)
 }
 
-// pageMeta is what an article page can contribute.
 type pageMeta struct {
 	Title       string
 	Description string
 	ImageURL    string
 }
 
-// apply overlays page metadata onto an article, keeping the sitemap's
-// value wherever the page offered nothing.
 func apply(art news.Article, meta pageMeta) news.Article {
 	if meta.Title != "" {
 		art.Title = meta.Title
@@ -142,10 +164,6 @@ func apply(art news.Article, meta pageMeta) news.Article {
 		art.Description = meta.Description
 	}
 	if meta.ImageURL != "" {
-		// resolveURL returns "" when it cannot be resolved, so a bad
-		// og:image never overwrites a valid sitemap ImageURL with a
-		// meaningless value — leaving art.ImageURL untouched is exactly
-		// what happens when the page offers no image at all.
 		if resolved := resolveURL(meta.ImageURL, art.URL); resolved != "" {
 			art.ImageURL = resolved
 		}
@@ -153,44 +171,152 @@ func apply(art news.Article, meta pageMeta) news.Article {
 	return art
 }
 
-// parseMeta extracts Open Graph and standard metadata from an HTML page.
-func parseMeta(body []byte) (pageMeta, error) {
-	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(body))
-	if err != nil {
-		return pageMeta{}, err
-	}
+type headMeta struct {
+	ogTitle      string
+	twitterTitle string
+	plainTitle   string
 
-	content := func(selector string) string {
-		node := doc.Find(selector).First()
-		if node.Length() == 0 {
-			return ""
-		}
-		value, ok := node.Attr("content")
-		if !ok {
-			return ""
-		}
-		return strings.TrimSpace(value)
-	}
+	ogDesc      string
+	twitterDesc string
+	plainDesc   string
 
-	return pageMeta{
-		Title: firstNonEmpty(
-			content(`meta[property="og:title"]`),
-			content(`meta[name="twitter:title"]`),
-			strings.TrimSpace(doc.Find("title").First().Text()),
-		),
-		Description: firstNonEmpty(
-			content(`meta[property="og:description"]`),
-			content(`meta[name="twitter:description"]`),
-			content(`meta[name="description"]`),
-		),
-		ImageURL: firstNonEmpty(
-			content(`meta[property="og:image"]`),
-			content(`meta[name="twitter:image"]`),
-		),
-	}, nil
+	ogImage      string
+	twitterImage string
 }
 
-// firstNonEmpty returns the first value that is not blank.
+func (m *headMeta) accept(prop, name, content string) {
+	key := prop
+	if key == "" {
+		key = name
+	}
+
+	switch key {
+	case "og:title":
+		if m.ogTitle == "" {
+			m.ogTitle = content
+		}
+	case "twitter:title":
+		if m.twitterTitle == "" {
+			m.twitterTitle = content
+		}
+	case "og:description":
+		if m.ogDesc == "" {
+			m.ogDesc = content
+		}
+	case "twitter:description":
+		if m.twitterDesc == "" {
+			m.twitterDesc = content
+		}
+	case "description":
+		if m.plainDesc == "" {
+			m.plainDesc = content
+		}
+	case "og:image":
+		if m.ogImage == "" {
+			m.ogImage = content
+		}
+	case "twitter:image":
+		if m.twitterImage == "" {
+			m.twitterImage = content
+		}
+	}
+}
+
+func (m *headMeta) finish() pageMeta {
+	return pageMeta{
+		Title:       firstNonEmpty(m.ogTitle, m.twitterTitle, m.plainTitle),
+		Description: firstNonEmpty(m.ogDesc, m.twitterDesc, m.plainDesc),
+		ImageURL:    firstNonEmpty(m.ogImage, m.twitterImage),
+	}
+}
+
+// parseHeadMeta scans HTML tokens until </head> or <body> and extracts Open
+// Graph, Twitter Card, and standard metadata in one streaming pass.
+func parseHeadMeta(r interface{ Read([]byte) (int, error) }) pageMeta {
+	z := html.NewTokenizer(r)
+
+	var (
+		meta     headMeta
+		inTitle  bool
+		titleBuf strings.Builder
+	)
+
+	for {
+		switch tt := z.Next(); tt {
+		case html.ErrorToken:
+			return meta.finish()
+
+		case html.StartTagToken, html.SelfClosingTagToken:
+			name, hasAttr := z.TagName()
+			switch string(name) {
+			case "body":
+				return meta.finish()
+			case "title":
+				if tt == html.StartTagToken && meta.plainTitle == "" {
+					inTitle = true
+				}
+			case "meta":
+				if !hasAttr {
+					continue
+				}
+				prop, metaName, content := readMetaAttrs(z)
+				if content == "" {
+					continue
+				}
+				meta.accept(prop, metaName, content)
+			}
+
+		case html.TextToken:
+			if inTitle && titleBuf.Len() < maxTitleBytes {
+				titleBuf.Write(z.Text())
+			}
+
+		case html.EndTagToken:
+			name, _ := z.TagName()
+			switch string(name) {
+			case "title":
+				if inTitle {
+					inTitle = false
+					if meta.plainTitle == "" {
+						meta.plainTitle = strings.TrimSpace(titleBuf.String())
+					}
+				}
+			case "head":
+				return meta.finish()
+			}
+		}
+	}
+}
+
+func readMetaAttrs(z *html.Tokenizer) (prop, name, content string) {
+	for {
+		k, v, more := z.TagAttr()
+		switch string(k) {
+		case "property":
+			prop = strings.ToLower(strings.TrimSpace(string(v)))
+		case "name":
+			name = strings.ToLower(strings.TrimSpace(string(v)))
+		case "content":
+			content = strings.TrimSpace(string(v))
+		}
+		if !more {
+			return prop, name, content
+		}
+	}
+}
+
+func isHTMLContentType(ct string) bool {
+	ct = strings.TrimSpace(ct)
+	if ct == "" {
+		return true
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return mediaType == "text/html" || mediaType == "application/xhtml+xml"
+}
+
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if trimmed := strings.TrimSpace(v); trimmed != "" {
@@ -200,11 +326,14 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-// resolveURL resolves a possibly relative URL against the article's URL.
-// It returns "" when either URL fails to parse, rather than the raw,
-// unresolved string: apply only overwrites the sitemap's ImageURL when
-// this returns something non-empty, so a page's unparseable og:image
-// leaves the sitemap's value in place instead of replacing it with junk.
+func urlHostname(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
 func resolveURL(raw, base string) string {
 	parsed, err := url.Parse(raw)
 	if err != nil {
@@ -213,6 +342,7 @@ func resolveURL(raw, base string) string {
 	if parsed.IsAbs() {
 		return parsed.String()
 	}
+
 	baseURL, err := url.Parse(base)
 	if err != nil {
 		return ""
