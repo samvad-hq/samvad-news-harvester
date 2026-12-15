@@ -1,16 +1,17 @@
 package source
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestParseURLSet(t *testing.T) {
+func TestDecodeDocumentURLSet(t *testing.T) {
 	t.Parallel()
 
-	raw := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+	raw := `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
         xmlns:news="http://www.google.com/schemas/sitemap-news/0.9"
         xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
@@ -27,23 +28,25 @@ func TestParseURLSet(t *testing.T) {
   <url>
     <loc>https://example.com/story-two</loc>
   </url>
-</urlset>`)
+</urlset>`
 
-	entries, err := parseURLSet(raw)
+	doc, err := decodeDocument(strings.NewReader(raw))
 	require.NoError(t, err)
-	require.Len(t, entries, 2)
+	require.Equal(t, kindURLSet, doc.kind)
+	require.Len(t, doc.urls, 2)
+	require.False(t, doc.urlsTruncated)
 
-	require.Equal(t, "https://example.com/story-one", entries[0].Loc)
-	require.Equal(t, "Story One", entries[0].News.Title)
-	require.Equal(t, "politics, delhi", entries[0].News.Keywords)
-	require.Equal(t, "https://example.com/one.jpg", entries[0].Images[0].Loc)
-	require.Empty(t, entries[1].News.Title)
+	require.Equal(t, "https://example.com/story-one", doc.urls[0].Loc)
+	require.Equal(t, "Story One", doc.urls[0].News.Title)
+	require.Equal(t, "politics, delhi", doc.urls[0].News.Keywords)
+	require.Equal(t, "https://example.com/one.jpg", doc.urls[0].Images[0].Loc)
+	require.Empty(t, doc.urls[1].News.Title)
 }
 
-func TestParseSitemapIndexKeepsLastmod(t *testing.T) {
+func TestDecodeDocumentSitemapIndexKeepsLastmod(t *testing.T) {
 	t.Parallel()
 
-	raw := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+	raw := `<?xml version="1.0" encoding="UTF-8"?>
 <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <sitemap>
     <loc>https://example.com/news-1.xml</loc>
@@ -53,33 +56,38 @@ func TestParseSitemapIndexKeepsLastmod(t *testing.T) {
     <loc>  https://example.com/news-2.xml  </loc>
   </sitemap>
   <sitemap><loc></loc></sitemap>
-</sitemapindex>`)
+</sitemapindex>`
 
-	entries, err := parseSitemapIndex(raw)
+	doc, err := decodeDocument(strings.NewReader(raw))
 	require.NoError(t, err)
-	require.Len(t, entries, 2, "blank locs are dropped")
-	require.Equal(t, "https://example.com/news-1.xml", entries[0].Loc)
-	require.Equal(t, "https://example.com/news-2.xml", entries[1].Loc)
-	require.False(t, entries[0].LastMod.IsZero())
-	require.True(t, entries[1].LastMod.IsZero())
+	require.Equal(t, kindIndex, doc.kind)
+	require.Len(t, doc.children, 2, "blank locs are dropped")
+	require.Equal(t, "https://example.com/news-1.xml", doc.children[0].Loc)
+	require.Equal(t, "https://example.com/news-2.xml", doc.children[1].Loc)
+	require.False(t, doc.children[0].LastMod.IsZero())
+	require.True(t, doc.children[1].LastMod.IsZero())
 }
 
-func TestParseToleratesMalformedEntities(t *testing.T) {
+func TestDecodeDocumentToleratesMalformedEntitiesAndIgnoresExpansion(t *testing.T) {
 	t.Parallel()
 
-	// The Hindu's sitemap has emitted a bare "&K;" entity. A strict decoder
-	// fails the whole document and drops the source's entire crawl.
-	raw := []byte(`<urlset xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">
+	raw := `<?xml version="1.0"?>
+<!DOCTYPE urlset [
+  <!ENTITY lol "lol">
+  <!ENTITY lol2 "&lol;&lol;&lol;&lol;">
+]>
+<urlset xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">
   <url>
     <loc>https://example.com/a</loc>
-    <news:news><news:title>Wipro &K; Infosys</news:title></news:news>
+    <news:news><news:title>Wipro &K; Infosys &lol2;</news:title></news:news>
   </url>
-</urlset>`)
+</urlset>`
 
-	entries, err := parseURLSet(raw)
+	doc, err := decodeDocument(strings.NewReader(raw))
 	require.NoError(t, err)
-	require.Len(t, entries, 1)
-	require.Contains(t, entries[0].News.Title, "Wipro")
+	require.Len(t, doc.urls, 1)
+	require.Contains(t, doc.urls[0].News.Title, "Wipro")
+	require.NotContains(t, doc.urls[0].News.Title, "lollol")
 }
 
 func TestParsePublicationDate(t *testing.T) {
@@ -140,7 +148,7 @@ func TestParseKeywords(t *testing.T) {
 	require.Nil(t, parseKeywords(" , , "))
 }
 
-func TestRootKind(t *testing.T) {
+func TestDecodeDocumentRootKind(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -184,10 +192,10 @@ func TestRootKind(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			kind, root, err := rootKind([]byte(tt.raw))
+			doc, err := decodeDocument(strings.NewReader(tt.raw))
 			require.NoError(t, err)
-			require.Equal(t, tt.wantKind, kind)
-			require.Equal(t, tt.wantRoot, root)
+			require.Equal(t, tt.wantKind, doc.kind)
+			require.Equal(t, tt.wantRoot, doc.root)
 		})
 	}
 }

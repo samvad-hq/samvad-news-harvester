@@ -1,16 +1,13 @@
 package source
 
 import (
-	"bytes"
 	"encoding/xml"
+	"errors"
+	"io"
 	"strings"
 	"time"
 )
 
-// The news and image namespaces appear inline in the struct tags below,
-// because encoding/xml needs them there as literals.
-
-// urlEntry is one <url> record in a sitemap.
 type urlEntry struct {
 	Loc     string       `xml:"loc"`
 	LastMod string       `xml:"lastmod"`
@@ -18,8 +15,6 @@ type urlEntry struct {
 	Images  []imageEntry `xml:"http://www.google.com/schemas/sitemap-image/1.1 image"`
 }
 
-// newsDetail is the news: extension block. It is optional: publishers mix
-// annotated and plain <url> records under one index.
 type newsDetail struct {
 	PublicationDate string `xml:"http://www.google.com/schemas/sitemap-news/0.9 publication_date"`
 	Keywords        string `xml:"http://www.google.com/schemas/sitemap-news/0.9 keywords"`
@@ -30,10 +25,6 @@ type imageEntry struct {
 	Loc string `xml:"http://www.google.com/schemas/sitemap-image/1.1 loc"`
 }
 
-// indexEntry is one <sitemap> record in a sitemap index. LastMod is kept
-// because it lets a later change skip children that have not moved since
-// the previous crawl — Times of India's index carries one timestamp per
-// child, and only one of them typically changes between ticks.
 type indexEntry struct {
 	Loc     string
 	LastMod time.Time
@@ -44,96 +35,168 @@ type rawIndexEntry struct {
 	LastMod string `xml:"lastmod"`
 }
 
-// newDecoder returns a decoder tolerant of the malformed character
-// entities some publisher sitemaps emit. With Strict false an unknown
-// entity such as a bare "&K;" stays literal text rather than failing the
-// document, so one bad entity no longer drops a whole source's crawl.
-func newDecoder(data []byte) *xml.Decoder {
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	dec.Strict = false
-	return dec
-}
-
-// documentKind reports whether a document is a sitemap, a sitemap index, or
-// neither. Without this check, encoding/xml happily decodes an HTML error
-// page or an RSS/Atom feed into a struct with no matching children, which
-// looks identical to a genuinely empty sitemap: zero articles, no error.
 type documentKind int
 
-// The recognised document kinds. kindUnknown is the zero value so a
-// caller that forgets to check an error still gets the safe outcome.
 const (
 	kindUnknown documentKind = iota
 	kindURLSet
 	kindIndex
 )
 
-// rootKind reads the root element of an XML document and reports which
-// kind of sitemap document it is, along with the root element's local
-// name so a caller can name it in an error. It reads only as far as the
-// first start element, so malformed markup deeper in the document (for
-// example the entities newDecoder tolerates) never reaches this check.
-func rootKind(data []byte) (documentKind, string, error) {
-	dec := newDecoder(data)
+type parsedDocument struct {
+	kind              documentKind
+	root              string
+	urls              []urlEntry
+	urlsTruncated     bool
+	children          []indexEntry
+	childrenTruncated bool
+}
+
+// decodeDocument parses a sitemap or sitemapindex in a single streaming pass,
+// halting as soon as maxURLsPerSitemap, maxIndexChildren, or an unknown root
+// element is seen.
+func decodeDocument(r io.Reader) (parsedDocument, error) {
+	// Strict false lets malformed entities such as "&K;" pass through as
+	// literal text instead of failing a whole publisher crawl.
+	dec := xml.NewDecoder(r)
+	dec.Strict = false
+
+	rootSE, err := firstStartElement(dec)
+	if err != nil {
+		return parsedDocument{}, err
+	}
+
+	switch rootSE.Name.Local {
+	case "urlset":
+		urls, truncated, err := decodeURLSet(dec, maxURLsPerSitemap)
+		if err != nil {
+			return parsedDocument{}, err
+		}
+		return parsedDocument{
+			kind:          kindURLSet,
+			root:          rootSE.Name.Local,
+			urls:          urls,
+			urlsTruncated: truncated,
+		}, nil
+
+	case "sitemapindex":
+		children, truncated, err := decodeSitemapIndex(dec, maxIndexChildren)
+		if err != nil {
+			return parsedDocument{}, err
+		}
+		return parsedDocument{
+			kind:              kindIndex,
+			root:              rootSE.Name.Local,
+			children:          children,
+			childrenTruncated: truncated,
+		}, nil
+
+	default:
+		return parsedDocument{
+			kind: kindUnknown,
+			root: rootSE.Name.Local,
+		}, nil
+	}
+}
+
+func firstStartElement(dec *xml.Decoder) (xml.StartElement, error) {
 	for {
 		tok, err := dec.Token()
 		if err != nil {
-			return kindUnknown, "", err
+			return xml.StartElement{}, err
 		}
-		se, ok := tok.(xml.StartElement)
-		if !ok {
-			continue
-		}
-		switch se.Name.Local {
-		case "urlset":
-			return kindURLSet, se.Name.Local, nil
-		case "sitemapindex":
-			return kindIndex, se.Name.Local, nil
-		default:
-			return kindUnknown, se.Name.Local, nil
+		if se, ok := tok.(xml.StartElement); ok {
+			return se, nil
 		}
 	}
 }
 
-// parseURLSet decodes the <url> records from a sitemap.
-func parseURLSet(data []byte) ([]urlEntry, error) {
-	var doc struct {
-		URLs []urlEntry `xml:"url"`
+func decodeURLSet(dec *xml.Decoder, maxURLs int) ([]urlEntry, bool, error) {
+	var entries []urlEntry
+
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return entries, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+
+		switch t := tok.(type) {
+		case xml.EndElement:
+			if t.Name.Local == "urlset" {
+				return entries, false, nil
+			}
+		case xml.StartElement:
+			if t.Name.Local != "url" {
+				if err := dec.Skip(); err != nil {
+					return nil, false, err
+				}
+				continue
+			}
+
+			if len(entries) >= maxURLs {
+				return entries, true, nil
+			}
+
+			var entry urlEntry
+			if err := dec.DecodeElement(&entry, &t); err != nil {
+				return nil, false, err
+			}
+			entries = append(entries, entry)
+		}
 	}
-	if err := newDecoder(data).Decode(&doc); err != nil {
-		return nil, err
-	}
-	return doc.URLs, nil
 }
 
-// parseSitemapIndex decodes the child sitemaps from an index, dropping
-// entries with a blank location.
-func parseSitemapIndex(data []byte) ([]indexEntry, error) {
-	var doc struct {
-		Sitemaps []rawIndexEntry `xml:"sitemap"`
-	}
-	if err := newDecoder(data).Decode(&doc); err != nil {
-		return nil, err
-	}
+func decodeSitemapIndex(dec *xml.Decoder, maxChildren int) ([]indexEntry, bool, error) {
+	var children []indexEntry
 
-	out := make([]indexEntry, 0, len(doc.Sitemaps))
-	for _, s := range doc.Sitemaps {
-		loc := strings.TrimSpace(s.Loc)
-		if loc == "" {
-			continue
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return children, false, nil
 		}
-		entry := indexEntry{Loc: loc}
-		if t, ok := parsePublicationDate(s.LastMod); ok {
-			entry.LastMod = t
+		if err != nil {
+			return nil, false, err
 		}
-		out = append(out, entry)
+
+		switch t := tok.(type) {
+		case xml.EndElement:
+			if t.Name.Local == "sitemapindex" {
+				return children, false, nil
+			}
+		case xml.StartElement:
+			if t.Name.Local != "sitemap" {
+				if err := dec.Skip(); err != nil {
+					return nil, false, err
+				}
+				continue
+			}
+
+			if len(children) >= maxChildren {
+				return children, true, nil
+			}
+
+			var raw rawIndexEntry
+			if err := dec.DecodeElement(&raw, &t); err != nil {
+				return nil, false, err
+			}
+
+			loc := strings.TrimSpace(raw.Loc)
+			if loc == "" {
+				continue
+			}
+
+			entry := indexEntry{Loc: loc}
+			if lm, ok := parsePublicationDate(raw.LastMod); ok {
+				entry.LastMod = lm
+			}
+			children = append(children, entry)
+		}
 	}
-	return out, nil
 }
 
-// publicationLayouts are tried in order. The old code accepted RFC3339
-// alone and silently returned the zero time for everything else, which put
-// those articles at the Unix epoch for any consumer sorting by date.
 var publicationLayouts = []string{
 	time.RFC3339,
 	"2006-01-02T15:04:05Z0700",
@@ -143,27 +206,27 @@ var publicationLayouts = []string{
 	"2006-01-02",
 }
 
-// parsePublicationDate parses a sitemap timestamp, reporting whether it
-// succeeded so the caller can distinguish "no date" from "the epoch".
 func parsePublicationDate(raw string) (time.Time, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return time.Time{}, false
 	}
+
 	for _, layout := range publicationLayouts {
 		if t, err := time.Parse(layout, raw); err == nil {
 			return t.UTC(), true
 		}
 	}
+
 	return time.Time{}, false
 }
 
-// parseKeywords splits the comma-separated news:keywords value.
 func parseKeywords(raw string) []string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil
 	}
+
 	parts := strings.Split(raw, ",")
 	out := make([]string, 0, len(parts))
 	for _, p := range parts {
@@ -171,13 +234,13 @@ func parseKeywords(raw string) []string {
 			out = append(out, kw)
 		}
 	}
+
 	if len(out) == 0 {
 		return nil
 	}
 	return out
 }
 
-// firstImage returns the first non-blank image location.
 func firstImage(images []imageEntry) string {
 	for _, img := range images {
 		if loc := strings.TrimSpace(img.Loc); loc != "" {
