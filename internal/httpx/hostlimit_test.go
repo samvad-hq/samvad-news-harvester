@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/httpx"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/httpx"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
 )

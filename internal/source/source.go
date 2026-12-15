@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/config"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/config"
 )
 
 // TypeNewsSitemap is the only source type.

@@ -15,11 +15,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
-	"github.com/samvad-hq/samvad-news-harvester/internal/sink"
-	"github.com/samvad-hq/samvad-news-harvester/internal/source"
-	"github.com/samvad-hq/samvad-news-harvester/internal/state"
-	"github.com/samvad-hq/samvad-news-harvester/internal/telemetry"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/sink"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/source"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/state"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/telemetry"
 	"golang.org/x/sync/errgroup"
 )
 

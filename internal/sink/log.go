@@ -5,7 +5,7 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
 )
 
 // Log writes each event to the service's structured logger.

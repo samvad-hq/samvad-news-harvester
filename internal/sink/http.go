@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
 )
 
 const maxErrorBodyBytes = 512

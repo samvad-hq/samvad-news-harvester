@@ -11,8 +11,8 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
-	"github.com/samvad-hq/samvad-news-harvester/internal/state"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/state"
 	"github.com/stretchr/testify/require"
 )
 

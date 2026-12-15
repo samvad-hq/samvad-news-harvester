@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/telemetry"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/telemetry"
 	"github.com/stretchr/testify/require"
 )
 

@@ -12,7 +12,7 @@ import (
 	"log/slog"
 	"sync"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
 )
 
 // Sink delivers one pre-encoded event to one destination.

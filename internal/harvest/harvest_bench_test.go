@@ -6,11 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/harvest"
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
-	"github.com/samvad-hq/samvad-news-harvester/internal/sink"
-	"github.com/samvad-hq/samvad-news-harvester/internal/source"
-	"github.com/samvad-hq/samvad-news-harvester/internal/state"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/harvest"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/sink"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/source"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/state"
 )
 
 type noopBatchSink struct{}

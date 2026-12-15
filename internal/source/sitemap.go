@@ -14,8 +14,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/httpx"
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/httpx"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
 	"golang.org/x/net/publicsuffix"
 	"golang.org/x/sync/errgroup"
 )

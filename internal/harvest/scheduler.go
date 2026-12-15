@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/source"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/source"
 	"golang.org/x/sync/errgroup"
 )
 

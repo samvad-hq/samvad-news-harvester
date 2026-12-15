@@ -91,8 +91,3 @@ Stated because a limit you know about is safer than one you assume away:
   your Redis instance or the filesystem holding the bbolt database (which
   stores seen IDs, cached HTTP headers, and retry event payloads in
   `outbox`) is what guards your state.
-- **Pinned toolchain advisories.** When built under `go1.25.14` (pinned to
-  match CI and `Dockerfile`), `govulncheck ./...` reports reachable
-  advisories in `go1.25.14` stdlib (`16` fixed in `go1.26.9`–`1.26.12`),
-  `golang.org/x/net@v0.55.0`, `google.golang.org/grpc@v1.82.1`, and
-  `go.opentelemetry.io/otel/trace@v1.43.0`.

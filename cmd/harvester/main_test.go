@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/config"
-	"github.com/samvad-hq/samvad-news-harvester/internal/httpx"
-	"github.com/samvad-hq/samvad-news-harvester/internal/sink"
-	"github.com/samvad-hq/samvad-news-harvester/internal/source"
-	"github.com/samvad-hq/samvad-news-harvester/internal/state"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/config"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/httpx"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/sink"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/source"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/state"
 	"github.com/stretchr/testify/require"
 )
 

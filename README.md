@@ -20,7 +20,13 @@ of a page — Open Graph title, description and image — and nothing else.
 
 ## Quickstart
 
-No account, no credentials, no cloud service. Clone it and run it:
+No account, no credentials, no cloud service. Install or clone and run:
+
+```bash
+go install github.com/samvad-hq/samvad-news-harvester/v2/cmd/harvester@latest
+```
+
+Or run from a local checkout:
 
 ```bash
 git clone https://github.com/samvad-hq/samvad-news-harvester
@@ -84,7 +90,7 @@ no flags the process stays up with independent per-source schedules on
 
 ```bash
 go run ./cmd/harvester -version
-# samvad-news-harvester devel (c2d2606fa329) built 2026-12-15T14:00:00Z go1.25.14 darwin/arm64
+# samvad-news-harvester devel (c2d2606fa329) built 2026-12-15T14:00:00Z go1.26.12 darwin/arm64
 ```
 
 `-validate` checks environment config, `configs/sources.yaml`, and
@@ -300,19 +306,19 @@ add a config block next to `HTTPConfig`/`SQSConfig` in
 
 ## `v0.2.0` vs V2 comparison
 
-Measured on Apple M1 (`darwin/arm64`), Go `1.25.14`, comparing `v0.2.0`
-(`2802f55`) against V2 (`0797a24`) — see
+Measured on Apple M1 (`darwin/arm64`), Go `1.26.12` for V2 against `v0.2.0`
+(`2802f55`) on Go `1.25.14` — see
 [docs/decisions.md](docs/decisions.md#v020-vs-v2-comparison-scorecard) for
-full benchmark methodology and `govulncheck` notes:
+the full benchmark table:
 
 | Area | `v0.2.0` | V2 |
 |---|---|---|
-| **500 KB `<head>` HTML parse** | `6.95 ms` / `4.09 MB` / `66,163` allocs (`goquery`) | `3.33 µs` / `5.05 KB` / `29` allocs (**~2,087x faster**, **~810x less heap**) |
+| **500 KB `<head>` HTML parse** | `6.95 ms` / `4.09 MB` / `66,163` allocs (`goquery`) | `4.54 µs` / `5.55 KB` / `73` allocs (**~1,529x faster**, **~737x less heap**) |
 | **Sitemap fetch & XML decode** | Buffers up to 8 MiB, double-parses XML, no `304` or `<lastmod>` skip | Streaming single-pass XML + `.xml.gz`, `304` GET, concurrent index + `<lastmod>` skip |
 | **Scheduler & pipeline** | Global `RunOnce` tick; `Enrich` barrier blocks delivery | Staggered per-source schedulers; streaming `EnrichOne` into coalesced batches |
 | **State & partial failure recovery** | Unmarked replay to every sink; Bolt read-path cleanup | Unified `state` (`seen` + failure-only `outbox` + `http_cache`); background Bolt sweep |
 | **Sinks & wire cost** | Marshal per sink; 1 RPC per article on SQS/SNS | Single `EncodedEvent` marshal; SQS/SNS 10-item batching + IAM default creds; optional HTTP batch |
-| **Test coverage / binary / deps** | `79.2%` `-race` / `27M` binary / `232` modules | `82.4%` `-race` / `28M` binary / `228` modules (`0` lint issues) |
+| **Test coverage / binary / scan** | `79.2%` `-race` / `27M` binary | `82.4%` `-race` / `28M` binary (`0` lint issues, `0` `govulncheck` vulnerabilities) |
 
 ## Documentation
 
@@ -330,9 +336,9 @@ full benchmark methodology and `govulncheck` notes:
 
 ## Development
 
-Requires **Go 1.25** — `golang.org/x/net` needs it as of the versions
-this module pins — and **golangci-lint v2** (`make lint` checks and tells
-you how to install it if you have v1).
+Requires **Go 1.26** (`1.26.12` pinned via `go.mod` toolchain) and
+**golangci-lint v2** (`make lint` checks and tells you how to install it
+if you have v1).
 
 ```bash
 make test                    # go test ./...

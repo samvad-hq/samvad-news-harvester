@@ -240,8 +240,8 @@ or `<body>` opens, dropping `goquery` and `cascadia`.
 **Why.** `v0.2.0` buffered up to `1 MiB` and constructed a full DOM tree
 to answer `<title>` and `<meta>` selectors. Stopping at the head boundary on
 a 500 KB HTML document cuts parse cost from `6.95 ms` / `4.09 MB` (`66,163`
-allocations) to `3.33 µs` / `5.0 KB` (`29` allocations) and shrinks `go.mod`
-from 232 to 228 modules.
+allocations) to `4.54 µs` / `5.55 KB` (`73` allocations) and eliminates the
+DOM tree dependency chain.
 
 **What it costs.** Any metadata placed inside `<body>` instead of `<head>` is
 ignored — consistent with HTML, Open Graph, and Twitter Card conventions.
@@ -275,28 +275,20 @@ sinks — this invariant enforces at-least-once safety.
 
 ## `v0.2.0` vs V2 Comparison Scorecard
 
-Measured on Apple M1 (`darwin/arm64`), Go `1.25.14`, comparing tagged
-commit `2802f55` (`v0.2.0`) against `0797a24` (`v2.0.0`):
+Measured on Apple M1 (`darwin/arm64`), comparing tagged `v0.2.0` (`2802f55`,
+Go `1.25.14`) against V2 (`v2` module, Go `1.26.12`, `0` `govulncheck`
+vulnerabilities):
 
-| Metric | `v0.2.0` (`2802f55`) | V2 (`0797a24`) | Change / Notes |
+| Metric | `v0.2.0` (`2802f55`) | V2 (Go `1.26.12`) | Change / Notes |
 |---|---|---|---|
-| **500 KB HTML `<head>` parse** (`BenchmarkParseHeadMeta500KBBody`) | `6,949,687 ns/op` / `4,091,413 B/op` / `66,163 allocs` | `3,330 ns/op` / `5,048 B/op` / `29 allocs` | **~2,087x faster**, **~810x less heap** (stops at `</head>`) |
-| **274 KB sitemap XML decode** (`hindustantimes.xml`) | `3,804,987 ns/op` (`1,257,046 B/op`, `26,486` allocs; after 8 MiB buffer + double parse) | `3,769,441 ns/op` (`1,263,261 B/op`, `26,442` allocs; streaming `io.Reader`) | Removes 8 MiB HTTP body buffer + double parse; adds `.xml.gz` (`4,548,672 ns/op`), `304`, and `<lastmod>` skip |
-| **Canonical URL derivation** (`BenchmarkCanonicalURL`) | `1,027 ns/op` / `752 B/op` / `13 allocs` | `993.2 ns/op` / `752 B/op` / `13 allocs` | Preserves canonical SHA-256 identity; adds raw `[32]byte` `Digest` for Bolt |
-| **Event serialization** (`BenchmarkEncodeEvent`) | `1,044 ns/op` / `896 B/op` / `4 allocs` (repeated per sink) | `1,070 ns/op` / `880 B/op` / `4 allocs` (once per event) | Single `EncodedEvent` marshal across all sinks (`schema_version: 2`, omits duplicate `article.source_id` + zero `published_at`) |
-| **100-article crawl pass** (`BenchmarkRunOnceStreamed100Articles`) | `94,794 ns/op` / `86,163 B/op` / `821 allocs` (sync slice enrich, unserialized `noop` sink) | `173,710 ns/op` / `125,390 B/op` / `847 allocs` (streaming workers + 100x JSON marshal + `WithoutCancel` commit) | Eliminates enrich stage barrier; amortizes cloud RPCs via 10-item batching |
-| **`-race` statement coverage** | `79.2%` | `82.4%` | `+3.2%` overall (`config` 96.7%, `news` 94.9%, `telemetry` 90.4%, `harvest` 88.5%, `source` 87.7%) |
-| **`go.mod` module count** | `232` | `228` | `-4` modules (`goquery` + `cascadia` removed) |
-| **Static `CGO_ENABLED=0` binary** | `27M` | `28M` | `+1M` (adds SQS/SNS batching, `/healthz`/`/readyz`/`/metrics`, outbox + HTTP cache) |
-| **`golangci-lint run`** | `0` issues | `0` issues | Strict v2 linter parity |
+| **500 KB HTML `<head>` parse** (`BenchmarkParseHeadMeta500KBBody`) | `6,949,687 ns/op` / `4,091,413 B/op` / `66,163 allocs` | `4,544 ns/op` / `5,552 B/op` / `73 allocs` | **~1,529x faster**, **~737x less heap** (stops at `</head>`) |
+| **274 KB sitemap XML decode** (`hindustantimes.xml`) | `3,804,987 ns/op` (`1,257,046 B/op`, `26,486` allocs; after 8 MiB buffer + double parse) | `3,448,870 ns/op` (`1,263,233 B/op`, `26,442` allocs; streaming `io.Reader`) | Removes 8 MiB HTTP body buffer + double parse; adds `.xml.gz` (`4,265,651 ns/op`), `304`, and `<lastmod>` skip |
+| **Canonical URL derivation** (`BenchmarkCanonicalURL`) | `1,027 ns/op` / `752 B/op` / `13 allocs` | `791.6 ns/op` / `672 B/op` / `9 allocs` | Faster (`-31%` allocs) while preserving SHA-256 identity; adds `[32]byte` `Digest` for Bolt |
+| **Event serialization** (`BenchmarkEncodeEvent`) | `1,044 ns/op` / `896 B/op` / `4 allocs` (repeated per sink) | `1,097 ns/op` / `880 B/op` / `4 allocs` (once per event) | Single `EncodedEvent` marshal across all sinks (`schema_version: 2`) |
+| **100-article crawl pass** (`BenchmarkRunOnceStreamed100Articles`) | `94,794 ns/op` / `86,163 B/op` / `821 allocs` (sync slice enrich, unserialized `noop` sink) | `164,695 ns/op` / `125,320 B/op` / `846 allocs` (streaming workers + 100x JSON marshal + `WithoutCancel` commit) | Eliminates enrich stage barrier; amortizes cloud RPCs via 10-item batching |
+| **`-race` statement coverage** | `79.2%` | `82.4%` | `+3.2%` overall (`config` 96.7%, `news` 94.9%, `telemetry` 90.4%, `harvest` 88.2%, `source` 87.7%) |
+| **Static `CGO_ENABLED=0` binary** | `27M` | `28M` | `+1M` (`237` `go list -m all` modules incl. `pubsub/v2`; adds batching, `/healthz`/`/readyz`/`/metrics`, outbox) |
+| **`golangci-lint` / `govulncheck`** | `0` issues | `0` lint issues / `0` vulnerabilities | Clean under `golangci-lint v2.13.2` and `govulncheck ./...` |
 | **Slow-source isolation** | Global blocking `RunOnce` tick | Independent staggered per-source loops | No cross-source HOL blocking |
 | **Partial sink failure recovery** | Unmarked whole-fanout redelivery | Healthy sinks clean; failure-only outbox | Eliminates healthy-sink duplicates + survives sitemap rotation |
 | **SQS / SNS delivery** | 1 RPC per article; required static keys | `SendMessageBatch` / `PublishBatch` (10 / 220 KiB) + IAM default creds | Up to 10x RPC reduction; IRSA/role native |
-
-**Security scan note.** Under pinned Go `1.25.14`, `govulncheck ./...` reports
-`21` reachable advisories from `go1.25.14` stdlib (`16` fixed in `go1.26.9`–
-`go1.26.12`), `golang.org/x/net@v0.55.0` (fixed in `v0.64.0`),
-`google.golang.org/grpc@v1.82.1` (fixed in `v1.83.1`), and
-`go.opentelemetry.io/otel/trace@v1.43.0` (fixed in `v1.47.0`). CI and
-container builds remain pinned to Go `1.25.14` until the base toolchain and
-dependency graph upgrade together.

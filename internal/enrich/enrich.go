@@ -15,9 +15,9 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/httpx"
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
-	"github.com/samvad-hq/samvad-news-harvester/internal/source"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/httpx"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/source"
 	"golang.org/x/net/html"
 	"golang.org/x/sync/errgroup"
 )

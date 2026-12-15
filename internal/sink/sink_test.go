@@ -10,8 +10,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
-	"github.com/samvad-hq/samvad-news-harvester/internal/sink"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/sink"
 	"github.com/stretchr/testify/require"
 )
 

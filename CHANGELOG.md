@@ -5,9 +5,11 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
 ## [2.0.0] - 2026-12-15
 
-A clean-slate V2 architecture rewrite in Go 1.25+ preserving all v0.2.0
+A clean-slate V2 architecture rewrite in Go 1.26+ preserving all v0.2.0
 capabilities while removing XML/DOM buffering, cross-source scheduling
 head-of-line blocking, duplicate JSON serialization, unbatched cloud RPCs,
 and whole-fanout partial-failure replay. **This release has intentional
@@ -91,6 +93,12 @@ breaking cleanups**: `DEDUPE_*` env vars moved to `STATE_*`, Bolt uses a
 
 ### Security
 
+- **Go `/v2` module path & release workflow** updated `go.mod` and internal
+  imports to `github.com/samvad-hq/samvad-news-harvester/v2` for SemVer
+  v2 compatibility, upgraded Go to `1.26.12` + `cloud.google.com/go/pubsub/v2`
+  + `option.WithAuthCredentialsFile` (`govulncheck ./...`: `0` vulnerabilities),
+  and added `.github/workflows/release.yml` for cross-platform archives,
+  checksums, and multi-arch `ghcr.io` images.
 - **Hardened failure & secret handling** in SQS/SNS config validation,
   `*url.Error` unwrapping on invalid proxy/source URLs, opaque `/readyz`
   error bodies, loopback default bind for `ADMIN_ADDR`, and static `gosec`
@@ -99,8 +107,8 @@ breaking cleanups**: `DEDUPE_*` env vars moved to `STATE_*`, Bolt uses a
 ### Removed
 
 - **`internal/dedupe`** replaced by `internal/state`.
-- **`goquery` and `cascadia`** dropped from `go.mod` (`232` -> `228`
-  modules).
+- **`goquery` and `cascadia`** dropped from direct parsing (plus moved GCP
+  Pub/Sub from deprecated `cloud.google.com/go/pubsub` v1 to `pubsub/v2`).
 
 ## [0.2.0] - 2026-09-10
 
@@ -370,3 +378,8 @@ Google News sitemap crawling with a per-provider proxy, Open Graph
 metadata scraping, bbolt-backed deduplication, and fan-out to HTTP, AWS
 SQS, AWS SNS and GCP Pub/Sub publishers, configured through `viper`,
 `zap` and `resty`.
+
+[Unreleased]: https://github.com/samvad-hq/samvad-news-harvester/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/samvad-hq/samvad-news-harvester/compare/v0.2.0...v2.0.0
+[0.2.0]: https://github.com/samvad-hq/samvad-news-harvester/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/samvad-hq/samvad-news-harvester/releases/tag/v0.1.0

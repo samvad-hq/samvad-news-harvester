@@ -5,17 +5,17 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"cloud.google.com/go/pubsub"
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
+	"cloud.google.com/go/pubsub/v2"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
 	"google.golang.org/api/option"
 )
 
 // PubSub delivers events to a Google Cloud Pub/Sub topic using the client
 // library's built-in message bundler.
 type PubSub struct {
-	id     string
-	client *pubsub.Client
-	topic  *pubsub.Topic
+	id        string
+	client    *pubsub.Client
+	publisher *pubsub.Publisher
 }
 
 // NewPubSub returns a Pub/Sub sink. A blank credentials file uses application
@@ -23,7 +23,7 @@ type PubSub struct {
 func NewPubSub(ctx context.Context, id string, cfg PubSubConfig) (*PubSub, error) {
 	var opts []option.ClientOption
 	if cfg.CredentialsFile != "" {
-		opts = append(opts, option.WithCredentialsFile(cfg.CredentialsFile))
+		opts = append(opts, option.WithAuthCredentialsFile(option.ServiceAccount, cfg.CredentialsFile))
 	}
 
 	client, err := pubsub.NewClient(ctx, cfg.ProjectID, opts...)
@@ -31,7 +31,7 @@ func NewPubSub(ctx context.Context, id string, cfg PubSubConfig) (*PubSub, error
 		return nil, fmt.Errorf("sink %s: create pubsub client: %w", id, err)
 	}
 
-	return &PubSub{id: id, client: client, topic: client.Topic(cfg.Topic)}, nil
+	return &PubSub{id: id, client: client, publisher: client.Publisher(cfg.Topic)}, nil
 }
 
 // Name returns the sink ID.
@@ -48,7 +48,7 @@ func (p *PubSub) Send(ctx context.Context, enc news.EncodedEvent) error {
 		}
 	}
 
-	result := p.topic.Publish(ctx, &pubsub.Message{
+	result := p.publisher.Publish(ctx, &pubsub.Message{
 		Data:       payload,
 		Attributes: map[string]string{"source_id": enc.Event.SourceID},
 	})
@@ -59,8 +59,8 @@ func (p *PubSub) Send(ctx context.Context, enc news.EncodedEvent) error {
 	return nil
 }
 
-// Close flushes the topic bundler and closes the Pub/Sub client.
+// Close flushes the publisher bundler and closes the Pub/Sub client.
 func (p *PubSub) Close() error {
-	p.topic.Stop()
+	p.publisher.Stop()
 	return p.client.Close()
 }
