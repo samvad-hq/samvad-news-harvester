@@ -91,6 +91,31 @@ func TestLoadFileRejects(t *testing.T) {
 			contains: "sqs.region is required",
 		},
 		{
+			name:     "sqs access_key_id without secret_access_key",
+			body:     "sinks:\n  - id: x\n    type: aws-sqs\n    sqs:\n      queue_url: https://sqs.example/q\n      region: ap-south-1\n      access_key_id: AKIAEXAMPLE\n",
+			contains: "sqs.secret_access_key is required",
+		},
+		{
+			name:     "sqs secret_access_key without access_key_id",
+			body:     "sinks:\n  - id: x\n    type: aws-sqs\n    sqs:\n      queue_url: https://sqs.example/q\n      region: ap-south-1\n      secret_access_key: SECRET\n",
+			contains: "sqs.access_key_id is required",
+		},
+		{
+			name:     "sqs access_key_id with blank secret_access_key",
+			body:     "sinks:\n  - id: x\n    type: aws-sqs\n    sqs:\n      queue_url: https://sqs.example/q\n      region: ap-south-1\n      access_key_id: AKIAEXAMPLE\n      secret_access_key: \"   \"\n",
+			contains: "sqs.secret_access_key is required",
+		},
+		{
+			name:     "sns access_key_id without secret_access_key",
+			body:     "sinks:\n  - id: x\n    type: aws-sns\n    sns:\n      topic_arn: arn:aws:sns:ap-south-1:123456789012:news\n      region: ap-south-1\n      access_key_id: AKIAEXAMPLE\n",
+			contains: "sns.secret_access_key is required",
+		},
+		{
+			name:     "sns secret_access_key without access_key_id",
+			body:     "sinks:\n  - id: x\n    type: aws-sns\n    sns:\n      topic_arn: arn:aws:sns:ap-south-1:123456789012:news\n      region: ap-south-1\n      secret_access_key: SECRET\n",
+			contains: "sns.access_key_id is required",
+		},
+		{
 			name:     "duplicate ids",
 			body:     "sinks:\n  - id: x\n    type: log\n    log: {}\n  - id: x\n    type: log\n    log: {}\n",
 			contains: "duplicate",
@@ -131,4 +156,57 @@ func TestDisabledSinksAreStillValidated(t *testing.T) {
 	// than the first time someone enables it in production.
 	_, err := sink.LoadFile(writeSinks(t, "sinks:\n  - id: x\n    type: http\n    enabled: false\n"))
 	require.Error(t, err)
+}
+
+func TestLoadFileAllowsSQSAndSNSWithoutStaticCredentials(t *testing.T) {
+	t.Parallel()
+
+	path := writeSinks(t, `
+sinks:
+  - id: sqs-iam
+    type: aws-sqs
+    sqs:
+      queue_url: https://sqs.ap-south-1.amazonaws.com/123456789012/news
+      region: ap-south-1
+  - id: sns-iam
+    type: aws-sns
+    sns:
+      topic_arn: arn:aws:sns:ap-south-1:123456789012:news
+      region: ap-south-1
+  - id: sqs-static
+    type: aws-sqs
+    sqs:
+      queue_url: "  https://sqs.ap-south-1.amazonaws.com/123456789012/other  "
+      region: " ap-south-1 "
+      access_key_id: " AKIAEXAMPLE "
+      secret_access_key: " secret-value "
+`)
+
+	got, err := sink.LoadFile(path)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+
+	require.Empty(t, got[0].SQS.AccessKeyID)
+	require.Empty(t, got[0].SQS.SecretAccessKey)
+	require.Empty(t, got[1].SNS.AccessKeyID)
+	require.Empty(t, got[1].SNS.SecretAccessKey)
+
+	require.Equal(t, "https://sqs.ap-south-1.amazonaws.com/123456789012/other", got[2].SQS.QueueURL)
+	require.Equal(t, "ap-south-1", got[2].SQS.Region)
+	require.Equal(t, "AKIAEXAMPLE", got[2].SQS.AccessKeyID)
+	require.Equal(t, "secret-value", got[2].SQS.SecretAccessKey)
+}
+
+func TestLoadFileHalfAWSCredentialErrorsDoNotLeakSecret(t *testing.T) {
+	t.Parallel()
+
+	const secret = "TOPSECRETKEYVALUE"
+	for _, body := range []string{
+		"sinks:\n  - id: q\n    type: aws-sqs\n    sqs:\n      queue_url: https://sqs.example/q\n      region: ap-south-1\n      secret_access_key: " + secret + "\n",
+		"sinks:\n  - id: t\n    type: aws-sns\n    sns:\n      topic_arn: arn:aws:sns:ap-south-1:1:news\n      region: ap-south-1\n      secret_access_key: " + secret + "\n",
+	} {
+		_, err := sink.LoadFile(writeSinks(t, body))
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), secret)
+	}
 }
