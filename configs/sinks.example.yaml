@@ -1,13 +1,15 @@
 # Where the harvester delivers events. Copy to configs/sinks.yaml and edit.
 #
-# Delivery is at-least-once. An article is recorded as seen only once every
-# enabled sink has accepted it, so a sink that was down when its neighbours
-# succeeded will receive the event again on the next crawl. Key on
+# Delivery is at-least-once per sink (schema_version: 2). When one sink fails
+# while others succeed, healthy sinks still receive the event without future
+# duplicates while the failing sink is retried via the persistent outbox. Key on
 # article.id.
 #
 # Credentials belong in the environment and are referenced as ${VAR}.
 # An unset variable expands to an empty string, which fails validation at
-# startup with the field named — never silently.
+# startup with the field named — never silently. For aws-sqs and aws-sns, omit
+# both access_key_id and secret_access_key to use IAM roles / the default AWS
+# credential chain.
 #
 # The four cloud sinks below are commented out. Every entry is validated
 # even when enabled: false, so a block with unset ${VAR}s fails at startup
@@ -31,6 +33,7 @@ sinks:
   #     url: ${WEBHOOK_URL}
   #     method: POST
   #     timeout: 10s
+  #     batch: false
   #     headers:
   #       Authorization: "Bearer ${WEBHOOK_AUTH_TOKEN}"
 

@@ -20,7 +20,13 @@ of a page — Open Graph title, description and image — and nothing else.
 
 ## Quickstart
 
-No account, no credentials, no cloud service. Clone it and run it:
+No account, no credentials, no cloud service. Install or clone and run:
+
+```bash
+go install github.com/samvad-hq/samvad-news-harvester/v2/cmd/harvester@latest
+```
+
+Or run from a local checkout:
 
 ```bash
 git clone https://github.com/samvad-hq/samvad-news-harvester
@@ -45,8 +51,8 @@ Swap in a webhook or a cloud queue by editing `configs/sinks.yaml` — see
 
 ### With Docker
 
-No Go toolchain needed. This brings up the harvester and a Redis dedupe
-store together:
+No Go toolchain needed. This brings up the harvester and a Redis state store
+(holding seen IDs, outbox retries, and HTTP cache validators) together:
 
 ```bash
 docker compose up --build
@@ -58,25 +64,37 @@ crawl your own sources, copy the examples to `configs/sources.yaml` and
 `configs/sinks.yaml` and uncomment the `volumes:` block in
 `docker-compose.yml`.
 
-Compose uses `DEDUPE_BACKEND=redis` rather than the bbolt default,
+Compose uses `STATE_BACKEND=redis` rather than the bbolt default,
 because a container's filesystem does not survive a rebuild — which is
 exactly the case that backend exists for. See
-[docs/configuration.md](docs/configuration.md#choosing-a-dedupe-backend).
+[docs/configuration.md](docs/configuration.md#choosing-a-state-backend).
 
 The image is a static binary on `scratch`, running as uid 65532. It has
 no shell and no package manager.
 
-### Flags
+### Flags & Admin Endpoints
 
-`-once` runs a single crawl and exits; with no flags the process stays up
-and crawls on `CRAWL_INTERVAL` (default 15m). `-version` reports which
-build is running:
+`-once` runs a single crawl, drains any due outbox entries, and exits; with
+no flags the process stays up with independent per-source schedules on
+`CRAWL_INTERVAL` (default `15m`) plus an HTTP admin server on `ADMIN_ADDR`
+(default `127.0.0.1:8080`, set empty to disable):
+
+- `GET /healthz`: process liveness (`200 OK`)
+- `GET /readyz`: verifies the configured state backend (`200 OK` or opaque `503`)
+- `GET /metrics`: Prometheus text exposition (`harvester_crawl_duration_seconds`,
+  `harvester_http_cache_total`, `harvester_articles_total`,
+  `harvester_sink_deliveries_total`, `harvester_outbox_pending`,
+  `harvester_outbox_retries_total`, `harvester_outbox_dropped_total`)
+
+`-version` reports which build is running:
 
 ```bash
 go run ./cmd/harvester -version
-# samvad-news-harvester devel (c2d2606fa329) built 2026-09-08T09:12:04Z go1.25.14 darwin/arm64
-``` `-validate` checks
-`configs/sources.yaml` and `configs/sinks.yaml` without crawling anything:
+# samvad-news-harvester devel (c2d2606fa329) built 2026-12-15T14:00:00Z go1.26.12 darwin/arm64
+```
+
+`-validate` checks environment config, `configs/sources.yaml`, and
+`configs/sinks.yaml` without crawling anything:
 
 ```bash
 go run ./cmd/harvester -validate
@@ -84,12 +102,12 @@ go run ./cmd/harvester -validate
 ```
 
 **`-once`'s exit code.** The process exits non-zero only when *every*
-configured source failed, not when any of them did. Some sources
+enabled source failed, not when any of them did. Some sources
 answering 403 or timing out on a given run is expected — three of the 26
 configured sources fail by design and have no working fixture — so
 exiting non-zero on any single failure would give a cron wrapper a
 permanently red exit code it learns to ignore. A total failure (every
-source, none delivered) is the case actually worth surfacing to an
+enabled source, none delivered) is the case actually worth surfacing to an
 orchestrator. `-once` always logs the crawl's errors regardless of which
 case it hits; only the exit code is conditional. The long-running mode
 (no flags) never exits on crawl failures at all — see
@@ -99,37 +117,38 @@ case it hits; only the exit code is conditional. The long-running mode
 
 ```mermaid
 flowchart LR
-    A[fetch<br/>sitemap XML] --> B[identify<br/>canonical URL + sha256]
-    B --> C[dedupe<br/>one read txn]
-    C --> D[enrich<br/>Open Graph tags]
-    D --> E[deliver<br/>fan out to sinks]
-    E --> F[mark<br/>one write txn]
+    A["fetch stream<br/>304 / lastmod skip"] --> B["identify<br/>canonical URL + sha256"]
+    B --> C["state unseen<br/>Bolt / Redis"]
+    C --> D["enrich head<br/>streaming x/net/html"]
+    D --> E["coalesce & fanout<br/>EncodedEvent batches"]
+    E --> F["commit state & cache<br/>seen + outbox + http_cache"]
 ```
 
-Each source runs all five stages independently, up to `SOURCE_CONCURRENCY`
-sources at once, and the two per-article stages — enrich and deliver — run
-their articles concurrently within the stage, under their own limits. One
-publisher answering 403 or timing out does not stop the others — see
-[docs/architecture.md](docs/architecture.md) for why.
+Each enabled source runs on its own staggered scheduler bounded globally by
+`SOURCE_CONCURRENCY`. Slow publishers no longer block fast ones, and unseen
+articles stream straight through `EnrichOne` into coalesced delivery
+batches without waiting for slow enrichment siblings to finish. See
+[docs/architecture.md](docs/architecture.md) for the full pipeline and
+failure guarantees.
 
 ## Delivery is at-least-once
 
-**An article is recorded as seen only once *every* enabled sink has
-accepted it.** If one sink is down while the others succeed, the event is
-redelivered to all of them on the next crawl — including the ones that
-already got it. This is the correct trade against the alternative, which
-is silently losing the article for the sink that was down.
+**Healthy sinks do not receive duplicates when a neighbour fails.** Each
+event is encoded once as `EncodedEvent`, sent across enabled sinks (using
+SQS `SendMessageBatch`, SNS `PublishBatch`, Pub/Sub bundling, or optional
+batched HTTP webhooks), and committed under `context.WithoutCancel`:
+`article.id` is recorded as `seen` while only failing `(article_id, sink_id)`
+pairs enter the persistent `outbox` for exponential-backoff retry.
 
-**Consumers must key on `article.id`**, which is the SHA-256 of the
-canonical URL and is stable across tracking parameters, trailing slashes,
-and scheme/host case. It does not change across redeliveries, so
-de-duplicating on it at the consumer is the correct and only way to get
-exactly-once semantics out of an at-least-once feed.
+**Consumers should still key on `article.id`**, which is the SHA-256 of the
+canonical URL and stays stable across tracking parameters, trailing slashes,
+and scheme/host case. Running with `STATE_BACKEND=none`, losing storage, or
+hitting an interrupted `outbox` commit can still redeliver an event, so
+idempotency on `article.id` guarantees exact deduplication downstream.
 
-**Events arrive in no particular order.** A source's articles are
-delivered concurrently, so a sink receives them interleaved rather than in
-the order the sitemap listed them. Order by `article.published_at` if
-order matters.
+**Events arrive in no particular order.** Sources schedule independently and
+articles stream as metadata arrives. Order by `article.published_at` if
+ordering matters downstream.
 
 ## Event shape
 
@@ -139,10 +158,10 @@ receives:
 
 ```json
 {
+  "schema_version": 2,
   "source_id": "thehindu",
   "source_name": "The Hindu",
   "article": {
-    "source_id": "thehindu",
     "id": "0cf1a235fcf922532a34935e3aecb25bd078990129c5529964425960ffe4ceaf",
     "title": "Delhi building collapse: Death toll rises to six, 11 rescued from debris in Satya Niketan",
     "url": "https://www.thehindu.com/news/cities/Delhi/delhi-building-collapse-in-satya-niketan-death-toll-rises-september-7-2026-updates/article71437297.ece",
@@ -157,16 +176,16 @@ receives:
 
 `article.original_url` appears only when the sitemap's link differed from
 the canonical form (a tracking parameter, a trailing slash, mixed host
-case). `article.description`, `image_url` and `keywords` are omitted when
-nothing supplied them.
+case). `article.description`, `image_url`, `keywords`, and zero
+`published_at` are omitted when empty.
 
 ## Configuration
 
 Everything is environment variables plus two YAML (or JSON) files:
 `configs/sources.yaml` (what to crawl) and `configs/sinks.yaml` (where to
-deliver). Full reference, including every environment variable, the choice
-of dedupe backend, and a v1-to-v2 migration table:
-[docs/configuration.md](docs/configuration.md).
+deliver). Full reference, including every `STATE_*` / `OUTBOX_*` /
+`ADMIN_ADDR` setting, backend trade-offs, IAM default credentials on AWS,
+and upgrade notes: [docs/configuration.md](docs/configuration.md).
 
 One source entry:
 
@@ -248,9 +267,14 @@ Then register the type in `cmd/harvester/main.go`. The real map, as it
 exists today, has exactly one entry:
 
 ```go
-// cmd/harvester/main.go — current state
+// cmd/harvester/main.go — current wiring
 Fetchers: map[string]harvest.Fetcher{
-	source.TypeNewsSitemap: source.NewSitemap(fetchClients, log),
+	source.TypeNewsSitemap: source.NewSitemap(
+		fetchClients,
+		log,
+		source.WithIndexConcurrency(cfg.IndexConcurrency),
+		source.WithHostLimiter(limiter),
+	),
 },
 ```
 
@@ -273,34 +297,49 @@ no interface to satisfy explicitly.
 
 ## Adding a sink
 
-Implement `sink.Sink` (`Name() string` and `Send(ctx, news.Event) error`),
+Implement `sink.Sink` (`Name() string` and `Send(ctx, news.EncodedEvent) error`)
+and optionally `sink.BatchSink` (`SendBatch(ctx, []news.EncodedEvent) []error`),
 add a config block next to `HTTPConfig`/`SQSConfig` in
-`internal/sink/config.go`, and add a `case` for it in the `build` function
-in `internal/sink/build.go`. `sink.Sink` is the one interface in this
-service that is exported for a real reason: five implementations (log,
-http, aws-sqs, aws-sns, gcp-pubsub) are selected at runtime from
-configuration.
+`internal/sink/config.go`, and add a `case` for it in `Build` inside
+`internal/sink/build.go`. Five implementations (`log`, `http`, `aws-sqs`,
+`aws-sns`, `gcp-pubsub`) are selected at runtime from configuration.
+
+## `v0.2.0` vs V2 comparison
+
+Measured on Apple M1 (`darwin/arm64`), Go `1.26.12` for V2 against `v0.2.0`
+(`2802f55`) on Go `1.25.14` — see
+[docs/decisions.md](docs/decisions.md#v020-vs-v2-comparison-scorecard) for
+the full benchmark table:
+
+| Area | `v0.2.0` | V2 |
+|---|---|---|
+| **500 KB `<head>` HTML parse** | `6.95 ms` / `4.09 MB` / `66,163` allocs (`goquery`) | `4.54 µs` / `5.55 KB` / `73` allocs (**~1,529x faster**, **~737x less heap**) |
+| **HTTP sitemap fetch (`274 KB`)** | `4.68 ms` / `2.68 MB` (buffers body, double-parses XML) | `3.89 ms` / `1.49 MB` (`-44.5%` heap on `200`) · `0.04 ms` / `7.7 KB` on `304` (**~115x faster**) |
+| **All 23 sitemap fixtures (`3.52 MB`)** | `56.79 ms` (`62.0 MB/s`) | `46.71 ms` (`75.4 MB/s`, single-pass streaming + `.xml.gz` + `<lastmod>` skip) |
+| **Scheduler & pipeline** | Global `RunOnce` tick; `Enrich` barrier blocks delivery | Staggered per-source schedulers; streaming `EnrichOne` into coalesced batches |
+| **State & partial failure recovery** | Unmarked replay to every sink; Bolt read-path cleanup | Unified `state` (`seen` + failure-only `outbox` + `http_cache`); background Bolt sweep |
+| **Sinks & wire cost** | Marshal per sink; 1 RPC per article on SQS/SNS | Single `EncodedEvent` marshal; SQS/SNS 10-item batching + IAM default creds; optional HTTP batch |
+| **Test coverage / binary / scan** | `79.2%` `-race` / `27M` binary | `82.4%` `-race` / `28M` binary (`0` lint issues, `0` `govulncheck` vulnerabilities) |
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md) — the five pipeline stages,
-  the concurrency model, what happens when each one fails, and the
-  interface inventory.
-- [docs/configuration.md](docs/configuration.md) — every environment
-  variable, both file schemas, the URL canonicalisation rules, and the
-  v1-to-v2 migration table.
-- [docs/decisions.md](docs/decisions.md) — the calls that shaped the
-  service and what would make each one wrong.
-- [SECURITY.md](SECURITY.md) — how to report a vulnerability, what the
-  service treats as untrusted, and the known limits of its protections.
+- [docs/architecture.md](docs/architecture.md) — streaming pipeline stages,
+  scheduler and concurrency model, failure/outbox handling, and interface
+  inventory.
+- [docs/configuration.md](docs/configuration.md) — environment variables,
+  state backend selection, source/sink schemas, and upgrade guides.
+- [docs/decisions.md](docs/decisions.md) — V2 design rationale, ADRs, and
+  measured `v0.2.0` vs V2 comparison scorecard.
+- [SECURITY.md](SECURITY.md) — vulnerability reporting, trust boundaries,
+  SSRF/admin protections, and known limits.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — toolchain requirements, the checks
   a pull request must pass, and the conventions the code holds to.
 
 ## Development
 
-Requires **Go 1.25** — `golang.org/x/net` needs it as of the versions
-this module pins — and **golangci-lint v2** (`make lint` checks and tells
-you how to install it if you have v1).
+Requires **Go 1.26** (`1.26.12` pinned via `go.mod` toolchain) and
+**golangci-lint v2** (`make lint` checks and tells you how to install it
+if you have v1).
 
 ```bash
 make test                    # go test ./...

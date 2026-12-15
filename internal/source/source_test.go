@@ -4,8 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/source"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/source"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,6 +41,36 @@ sources:
 	require.Equal(t, source.TypeNewsSitemap, src.Type)
 	require.Equal(t, "test-agent", src.Headers.UserAgent)
 	require.Equal(t, "thehindu", src.Ident())
+	require.True(t, src.IsEnabled())
+	require.True(t, src.ShouldEnrich())
+}
+
+func TestLoadFileReadsPerSourceV2Overrides(t *testing.T) {
+	t.Parallel()
+
+	path := writeSources(t, `
+sources:
+  - id: custom
+    name: Custom
+    type: news_sitemap
+    url: https://custom.example/news.xml
+    enabled: false
+    interval: 5m
+    per_host_rps: 0.5
+    enrich: false
+    headers:
+      user_agent: custom-agent
+`)
+
+	got, err := source.LoadFile(path)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+
+	src := got[0]
+	require.False(t, src.IsEnabled())
+	require.Equal(t, 5*time.Minute, src.Interval)
+	require.InDelta(t, 0.5, src.PerHostRPS, 0.001)
+	require.False(t, src.ShouldEnrich())
 }
 
 func TestLoadFileExpandsProxyFromEnv(t *testing.T) {
@@ -109,6 +140,16 @@ func TestLoadFileRejects(t *testing.T) {
 			body:     "sources: []\n",
 			contains: "no entries",
 		},
+		{
+			name:     "negative interval",
+			body:     "sources:\n  - id: x\n    name: X\n    type: news_sitemap\n    url: https://x.example/s.xml\n    interval: -1m\n    headers:\n      user_agent: a\n",
+			contains: "interval",
+		},
+		{
+			name:     "negative per_host_rps",
+			body:     "sources:\n  - id: x\n    name: X\n    type: news_sitemap\n    url: https://x.example/s.xml\n    per_host_rps: -2\n    headers:\n      user_agent: a\n",
+			contains: "per_host_rps",
+		},
 	}
 
 	for _, tt := range tests {
@@ -127,20 +168,26 @@ func TestLoadFileRejects(t *testing.T) {
 func TestLoadFileRejectsABadProxyURLWithoutLeakingItsPassword(t *testing.T) {
 	t.Parallel()
 
-	path := writeSources(t, `
+	for _, proxyURL := range []string{
+		"http://user:hunter2@",
+		"http://user:hunter2@proxy.internal:badport",
+		"http://user:hunter2@bad host/",
+	} {
+		path := writeSources(t, `
 sources:
   - id: x
     name: X
     type: news_sitemap
     url: https://x.example/s.xml
-    proxy: "http://user:hunter2@"
+    proxy: "`+proxyURL+`"
     headers:
       user_agent: a
 `)
 
-	_, err := source.LoadFile(path)
-	require.Error(t, err)
-	require.NotContains(t, err.Error(), "hunter2")
+		_, err := source.LoadFile(path)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "hunter2")
+	}
 }
 
 func TestHeadersMapSkipsEmptyValues(t *testing.T) {
@@ -153,4 +200,9 @@ func TestHeadersMapSkipsEmptyValues(t *testing.T) {
 		"User-Agent":      "agent",
 		"Accept-Language": "en-IN",
 	}, got)
+
+	hdr := h.HTTPHeader()
+	require.Equal(t, "agent", hdr.Get("User-Agent"))
+	require.Equal(t, "en-IN", hdr.Get("Accept-Language"))
+	require.Empty(t, hdr.Get("Accept"))
 }

@@ -3,7 +3,7 @@ package news_test
 import (
 	"testing"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
 	"github.com/stretchr/testify/require"
 )
 
@@ -203,4 +203,22 @@ func TestID(t *testing.T) {
 	require.Len(t, id, 64, "sha256 hex is 64 characters")
 	require.Equal(t, id, news.ID("https://example.com/story"), "must be deterministic")
 	require.NotEqual(t, id, news.ID("https://example.com/other"))
+}
+
+func TestDigestAndParseID(t *testing.T) {
+	t.Parallel()
+
+	canonical := "https://example.com/story"
+	digest := news.Digest(canonical)
+	id := news.ID(canonical)
+
+	parsed, err := news.ParseID(id)
+	require.NoError(t, err)
+	require.Equal(t, digest, parsed)
+
+	_, err = news.ParseID("not-hex")
+	require.Error(t, err)
+
+	_, err = news.ParseID("abcd")
+	require.Error(t, err)
 }

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/httpx"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/httpx"
 	"github.com/stretchr/testify/require"
 )
 
@@ -163,4 +163,68 @@ func TestGetBoundsTheDrain(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Get did not return while the handler was still holding the response open — the drain is not bounded")
 	}
+}
+
+func TestStreamSendsConditionalHeadersAndHandles304(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, `"etag-1"`, r.Header.Get("If-None-Match"))
+		require.Equal(t, "Sun, 06 Sep 2026 04:00:00 GMT", r.Header.Get("If-Modified-Since"))
+		require.Equal(t, "custom-agent", r.Header.Get("User-Agent"))
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	defer srv.Close()
+
+	c, err := httpx.New(5*time.Second, httpx.WithPrivateNetworksAllowed())
+	require.NoError(t, err)
+
+	headers := http.Header{}
+	headers.Set("User-Agent", "custom-agent")
+
+	err = c.Stream(t.Context(), srv.URL, httpx.RequestOptions{
+		Headers:         headers,
+		IfNoneMatch:     `"etag-1"`,
+		IfModifiedSince: "Sun, 06 Sep 2026 04:00:00 GMT",
+	}, func(resp *httpx.StreamResponse) error {
+		require.Equal(t, http.StatusNotModified, resp.Status)
+		require.False(t, resp.Truncated())
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+func TestStreamEarlyReturnAndParsesRetryAfterAndContentType(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte("<html><head><title>x</title></head><body>"))
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	c, err := httpx.New(5*time.Second, httpx.WithPrivateNetworksAllowed())
+	require.NoError(t, err)
+
+	err = c.Stream(t.Context(), srv.URL, httpx.RequestOptions{}, func(resp *httpx.StreamResponse) error {
+		require.Equal(t, http.StatusTooManyRequests, resp.Status)
+		require.Equal(t, "text/html; charset=utf-8", resp.ContentType)
+		// Clamped to 30s max so a huge Retry-After header cannot stall crawls.
+		require.Equal(t, 30*time.Second, resp.RetryAfter)
+
+		buf := make([]byte, 16)
+		n, readErr := resp.Body.Read(buf)
+		require.NoError(t, readErr)
+		require.Equal(t, 16, n)
+		return nil
+	})
+	require.NoError(t, err)
 }

@@ -50,7 +50,7 @@
 			"cwd": "${workspaceFolder}",
 			"console": "integratedTerminal",
 			"env": {
-				"DEDUPE_BACKEND": "none",
+				"STATE_BACKEND": "none",
 				"LOG_LEVEL": "debug"
 			}
 		}

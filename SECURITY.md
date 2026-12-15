@@ -46,21 +46,33 @@ attack.
 
 - **SSRF.** The HTTP client refuses to dial loopback, link-local,
   unique-local, RFC1918-private, carrier-grade-NAT, multicast, broadcast
-  and unspecified addresses. The check runs on every address the transport
-  actually dials, so a redirect gets no free pass, and again at the URL
-  level before a request is issued. A sitemap index child on an unrelated
-  host is skipped rather than fetched.
+  and unspecified addresses. Direct connections resolve DNS once inside a
+  validated dialer, so redirects re-enter the check on every dialed IP
+  with no TOCTOU gap. Proxied clients run an additional URL-level check
+  both before issuing requests and inside `CheckRedirect`, failing closed on
+  DNS lookup errors and rejecting mixed public-plus-private responses.
+  Sitemap index children are scoped via `publicsuffix.EffectiveTLDPlusOne`
+  (with exact matching for IPs and empty-host rejection).
 - **Credential redaction.** Webhook URLs are redacted to scheme and host
   in every error and log line, because for Slack, Discord and Teams the
   URL path is the bearer credential. Proxy and Redis URLs are never echoed
-  in errors. Cloud credentials are reported as missing by name, never with
-  their value.
-- **Bounded reads.** Response bodies are capped at read time rather than
-  after buffering, a sitemap index is bounded in depth and child count, and
-  a single sitemap is capped at 5000 URLs.
-- **No code execution from input.** The service parses XML and HTML and
-  reads `<head>` metadata. It does not execute JavaScript, does not follow
-  arbitrary schemes, and never writes fetched content to disk.
+  in errors (malformed proxy/source URLs unwrap `*url.Error` so raw
+  `user:pass` strings never appear). Cloud credentials are reported as
+  missing by name, never with their value.
+- **Admin endpoint isolation.** When enabled, the `/healthz`, `/readyz`,
+  and `/metrics` server binds loopback (`127.0.0.1:8080`) by default, returns
+  opaque JSON status bodies on readiness errors without internal causes,
+  and exposes only operational counters and histograms (never article
+  titles, URLs, payloads, or secrets).
+- **Bounded streaming reads.** Sitemap and article HTML responses stream
+  from capped readers (`8 MiB` for sitemaps and bounded `.xml.gz` streams;
+  `512 KiB` and `</head>`/`<body>` early termination for enrichment) rather
+  than buffering full pages first. Strict YAML/JSON config decoding
+  rejects unknown fields, multi-document YAML streams, and trailing JSON
+  tokens.
+- **No code execution from input.** The service parses XML and `<head>`
+  HTML tokens. It does not execute JavaScript, does not follow arbitrary
+  schemes, and never writes fetched article bodies to disk.
 
 ## Known limits
 
@@ -73,7 +85,9 @@ Stated because a limit you know about is safer than one you assume away:
   the two lookups can pass it while the proxy connects somewhere private.
   This cannot be closed from inside this codebase.
 - **Delivery is at-least-once**, so a sink may receive the same event more
-  than once. This is a correctness contract, not a defect.
-- **The dedupe store is not authenticated by this service.** Whatever
-  guards your Redis instance or the filesystem holding the bbolt file is
-  what guards the dedupe state.
+  than once (for example with `STATE_BACKEND=none` or an interrupted
+  outbox commit). This is a correctness contract, not a defect.
+- **The state store is not authenticated by this service.** Whatever guards
+  your Redis instance or the filesystem holding the bbolt database (which
+  stores seen IDs, cached HTTP headers, and retry event payloads in
+  `outbox`) is what guards your state.

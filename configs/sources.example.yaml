@@ -4,6 +4,12 @@
 # consumption and advertised from robots.txt, which RSS feeds generally
 # are not — many publishers restrict feeds to personal, non-commercial use.
 #
+# Optional per-source overrides supported in V2:
+#   enabled: true | false     (default: true)
+#   interval: 5m              (default: CRAWL_INTERVAL)
+#   per_host_rps: 1.5         (default: PER_HOST_RPS)
+#   enrich: true | false      (default: true)
+#
 # Three of these (ndtv, firstpost, telegraphindia) answered 403 to a direct
 # request when this file was written. Set a proxy on those entries if you
 # need them.

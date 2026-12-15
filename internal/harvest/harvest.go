@@ -1,81 +1,104 @@
 // Package harvest runs the crawl loop.
 //
-// One pass over the source list is five stages per source: fetch the
-// sitemap, identify the articles, ask which are new, enrich those, and
-// deliver them. Sources run concurrently up to a configured limit; within
-// a source the stages are sequential, because each depends on the last.
-// The articles inside the enrich and deliver stages are themselves
-// processed concurrently, under their own limits.
+// Each enabled source runs on its own staggered schedule bounded by a shared
+// concurrency limit. Within one source, articles flow through conditional HTTP
+// sitemap fetch, state dedupe, streaming head enrichment, coalesced sink
+// delivery, shutdown-safe commit, and post-commit HTTP cache update.
 package harvest
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"sync"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
-	"github.com/samvad-hq/samvad-news-harvester/internal/sink"
-	"github.com/samvad-hq/samvad-news-harvester/internal/source"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/sink"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/source"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/state"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/telemetry"
 	"golang.org/x/sync/errgroup"
+)
+
+const (
+	defaultDeliveryBatchSize = 10
+	defaultOutboxMaxAge      = 24 * time.Hour
+	defaultOutboxMaxAttempts = 10
+	defaultOutboxPollEvery   = 30 * time.Second
+	defaultOutboxBatchLimit  = 256
+	defaultShutdownTimeout   = 10 * time.Second
 )
 
 // Fetcher reads the articles a source is currently listing.
 //
-// Declared here, at the consumer. It is exported only because Deps is
-// exported and its fields have to name it; nothing implements it outside
-// internal/source.
+// Declared here, at the consumer. Sitemaps also satisfy cachedFetcher via
+// FetchCached to reuse ETag, Last-Modified, and child lastmod state.
 type Fetcher interface {
 	Fetch(ctx context.Context, src source.Config) ([]news.Article, error)
 }
 
-// Enricher fills in metadata a sitemap does not carry. It returns a slice
-// of the same length and order as its input and cannot fail: an article
-// whose page will not load is returned unchanged.
+type cachedFetcher interface {
+	FetchCached(ctx context.Context, src source.Config, prev *source.HTTPCache) (source.FetchResult, error)
+}
+
+// Enricher fills in metadata a sitemap does not carry. Implementations may
+// additionally expose EnrichOne to stream articles through enrichment without
+// holding back fast hosts behind slow ones.
 type Enricher interface {
 	Enrich(ctx context.Context, src source.Config, arts []news.Article) []news.Article
 }
 
-// Deduper remembers which articles have already been delivered. Both
-// methods take whole batches: a single source can carry thousands of IDs.
-type Deduper interface {
+type streamEnricher interface {
+	EnrichOne(ctx context.Context, src source.Config, art news.Article) news.Article
+}
+
+// StateStore persists deduplicated article IDs, pending sink retries, and
+// conditional HTTP cache validators.
+type StateStore interface {
 	Unseen(ctx context.Context, ids []string) ([]string, error)
-	Mark(ctx context.Context, ids []string) error
+	Commit(ctx context.Context, batch state.CommitBatch) error
+	DueOutbox(ctx context.Context, now time.Time, limit int) ([]state.OutboxEntry, error)
+	ApplyOutbox(ctx context.Context, upd state.OutboxUpdate) error
+	GetHTTPCache(ctx context.Context, sourceID string) (*state.HTTPCache, error)
+	PutHTTPCache(ctx context.Context, sourceID string, cache state.HTTPCache) error
 }
 
-// Deps are everything the harvester needs.
+// Deps configures a Harvester instance.
 type Deps struct {
-	// Sources is the list to crawl, already validated.
-	Sources []source.Config
-	// Fetchers maps a source type to its fetcher.
-	Fetchers map[string]Fetcher
-	// Enricher fills in article metadata.
-	Enricher Enricher
-	// Deduper tracks delivered articles.
-	Deduper Deduper
-	// Sinks delivers events.
-	Sinks *sink.Fanout
-	// Log receives progress and failures.
-	Log *slog.Logger
-	// Interval is how often the full source list is crawled.
-	Interval time.Duration
-	// SourceConcurrency bounds how many sources are crawled at once.
-	SourceConcurrency int
-	// DeliveryConcurrency bounds how many of one source's articles are
-	// delivered to the sinks at once.
+	Sources             []source.Config
+	Fetchers            map[string]Fetcher
+	Enricher            Enricher
+	State               StateStore
+	Sinks               *sink.Fanout
+	Metrics             *telemetry.Metrics
+	Log                 *slog.Logger
+	Clock               func() time.Time
+	Interval            time.Duration
+	SourceConcurrency   int
+	ArticleConcurrency  int
 	DeliveryConcurrency int
+	OutboxMaxAge        time.Duration
+	OutboxMaxAttempts   int
+	OutboxPollInterval  time.Duration
+	OutboxBatchLimit    int
+	ShutdownTimeout     time.Duration
 }
 
-// Harvester crawls sources on an interval.
+// Harvester coordinates scheduled source crawls and durable sink delivery.
 type Harvester struct {
-	deps Deps
+	deps    Deps
+	enabled []source.Config
+
+	cooldownMu    sync.Mutex
+	sinkCooldowns map[string]time.Time
 }
 
-// New validates the dependencies and returns a harvester. Every source's
-// type must have a registered fetcher, so a typo in the sources file
-// fails at startup rather than on the first crawl.
+// New validates dependencies and returns a ready Harvester. Fetcher bindings
+// are checked for every configured source, including disabled ones, so config
+// typos fail immediately at startup.
 func New(d Deps) (*Harvester, error) {
 	var errs []error
 
@@ -88,8 +111,8 @@ func New(d Deps) (*Harvester, error) {
 	if d.Enricher == nil {
 		errs = append(errs, errors.New("harvest: enricher is required"))
 	}
-	if d.Deduper == nil {
-		errs = append(errs, errors.New("harvest: deduper is required"))
+	if d.State == nil {
+		errs = append(errs, errors.New("harvest: state store is required"))
 	}
 	if d.Sinks == nil || d.Sinks.Len() == 0 {
 		errs = append(errs, errors.New("harvest: at least one sink is required"))
@@ -107,59 +130,62 @@ func New(d Deps) (*Harvester, error) {
 		errs = append(errs, errors.New("harvest: delivery concurrency must be at least 1"))
 	}
 
+	enabled := make([]source.Config, 0, len(d.Sources))
 	for _, src := range d.Sources {
-		if _, ok := d.Fetchers[src.Type]; !ok {
-			errs = append(errs, fmt.Errorf("harvest: source %s has type %q with no registered fetcher", src.ID, src.Type))
+		if len(d.Fetchers) > 0 {
+			if _, ok := d.Fetchers[src.Type]; !ok {
+				errs = append(errs, fmt.Errorf("harvest: source %s has type %q with no registered fetcher", src.ID, src.Type))
+			}
 		}
+		if src.IsEnabled() {
+			enabled = append(enabled, src)
+		}
+	}
+	if len(d.Sources) > 0 && len(enabled) == 0 {
+		errs = append(errs, errors.New("harvest: no enabled sources configured"))
 	}
 
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
-	return &Harvester{deps: d}, nil
+
+	applyDepDefaults(&d)
+
+	return &Harvester{
+		deps:          d,
+		enabled:       enabled,
+		sinkCooldowns: make(map[string]time.Time),
+	}, nil
 }
 
-// Run crawls immediately and then on every interval, until ctx is done.
-//
-// A cancelled context is a clean shutdown, so Run returns nil. Crawl
-// failures are logged here and not returned, because the loop is expected
-// to outlive them — this is the one place in the service that logs an
-// error it received rather than returning it.
-func (h *Harvester) Run(ctx context.Context) error {
-	h.deps.Log.InfoContext(ctx, "harvester starting",
-		"sources", len(h.deps.Sources),
-		"sinks", h.deps.Sinks.Len(),
-		"interval", h.deps.Interval.String(),
-		"source_concurrency", h.deps.SourceConcurrency,
-		"delivery_concurrency", h.deps.DeliveryConcurrency,
-	)
-
-	if err := h.RunOnce(ctx); err != nil && ctx.Err() == nil {
-		h.deps.Log.ErrorContext(ctx, "crawl finished with errors", "error", err)
+func applyDepDefaults(d *Deps) {
+	if d.Clock == nil {
+		d.Clock = time.Now
 	}
-
-	ticker := time.NewTicker(h.deps.Interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			h.deps.Log.InfoContext(ctx, "harvester stopping", "reason", context.Cause(ctx))
-			return nil
-		case <-ticker.C:
-			if err := h.RunOnce(ctx); err != nil && ctx.Err() == nil {
-				h.deps.Log.ErrorContext(ctx, "crawl finished with errors", "error", err)
-			}
-		}
+	if d.ArticleConcurrency < 1 {
+		d.ArticleConcurrency = 1
+	}
+	if d.OutboxMaxAge <= 0 {
+		d.OutboxMaxAge = defaultOutboxMaxAge
+	}
+	if d.OutboxMaxAttempts <= 0 {
+		d.OutboxMaxAttempts = defaultOutboxMaxAttempts
+	}
+	if d.OutboxPollInterval <= 0 {
+		d.OutboxPollInterval = min(d.Interval, defaultOutboxPollEvery)
+	}
+	if d.OutboxBatchLimit <= 0 {
+		d.OutboxBatchLimit = defaultOutboxBatchLimit
+	}
+	if d.ShutdownTimeout <= 0 {
+		d.ShutdownTimeout = defaultShutdownTimeout
 	}
 }
 
-// RunOnce crawls every source once and returns the joined failures.
-//
-// One source failing does not stop the others: a publisher answering 403
-// should not cost you the other twenty-five. errgroup.WithContext is
-// deliberately not used for that reason — it would cancel siblings on the
-// first error.
+// SourceCount returns the number of enabled sources scheduled by this Harvester.
+func (h *Harvester) SourceCount() int { return len(h.enabled) }
+
+// RunOnce crawls every enabled source once and joins per-source failures.
 func (h *Harvester) RunOnce(ctx context.Context) error {
 	start := time.Now()
 
@@ -171,7 +197,7 @@ func (h *Harvester) RunOnce(ctx context.Context) error {
 	var g errgroup.Group
 	g.SetLimit(h.deps.SourceConcurrency)
 
-	for _, src := range h.deps.Sources {
+	for _, src := range h.enabled {
 		if ctx.Err() != nil {
 			break
 		}
@@ -184,11 +210,10 @@ func (h *Harvester) RunOnce(ctx context.Context) error {
 			return nil
 		})
 	}
-	// The goroutines never return an error, so Wait cannot fail.
-	_ = g.Wait()
+	_ = g.Wait() // Goroutines record errors into errs; none return non-nil errors.
 
 	h.deps.Log.InfoContext(ctx, "crawl complete",
-		"sources", len(h.deps.Sources),
+		"sources", len(h.enabled),
 		"failed_sources", len(errs),
 		"elapsed_ms", time.Since(start).Milliseconds(),
 	)
@@ -196,16 +221,7 @@ func (h *Harvester) RunOnce(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// FailedSources reports how many sources failed in the error RunOnce
-// returned, so a caller can tell "some sources failed" from "every source
-// failed" — the distinction cmd/harvester's -once flag needs to decide
-// whether a cron wrapper should see a non-zero exit, given that three of
-// the presently configured sources answer 403 by design and exiting
-// non-zero on any failure would make the exit code permanently red. This
-// is the smallest thing that exposes that distinction: RunOnce's return
-// type does not change, and neither does what Run does with it. It works
-// by relying on RunOnce joining exactly one wrapped error per failed
-// source via errors.Join, whose result implements Unwrap() []error.
+// FailedSources counts how many source errors are wrapped inside err.
 func FailedSources(err error) int {
 	if err == nil {
 		return 0
@@ -216,67 +232,144 @@ func FailedSources(err error) int {
 	return 1
 }
 
-// runSource takes one source through all five stages.
+type pipelineOutcome struct {
+	delivered      int
+	failedArticles int
+	aborted        bool
+	commitErr      error
+}
+
 func (h *Harvester) runSource(ctx context.Context, src source.Config) error {
 	start := time.Now()
 	log := h.deps.Log.With("source", src.ID)
+	errStage := ""
+	defer func() {
+		h.deps.Metrics.RecordCrawl(src.ID, errStage, time.Since(start))
+	}()
 
-	articles, err := h.deps.Fetchers[src.Type].Fetch(ctx, src)
+	articles, stagedCache, notModified, err := h.fetchSource(ctx, log, src)
 	if err != nil {
+		errStage = "fetch"
 		return fmt.Errorf("source %s: %w", src.ID, err)
 	}
-	fetched := len(articles)
-	if fetched == 0 {
-		log.InfoContext(ctx, "source listed no articles")
+	if notModified {
+		log.InfoContext(ctx, "source not modified", "elapsed_ms", time.Since(start).Milliseconds())
+		return nil
+	}
+
+	h.deps.Metrics.AddArticles(src.ID, "fetched", len(articles))
+	if len(articles) == 0 {
+		h.persistHTTPCache(ctx, log, src.ID, stagedCache)
+		log.InfoContext(ctx, "source listed no articles", "elapsed_ms", time.Since(start).Milliseconds())
 		return nil
 	}
 
 	fresh, err := h.selectFresh(ctx, articles)
 	if err != nil {
-		return fmt.Errorf("source %s: dedupe: %w", src.ID, err)
+		errStage = "state"
+		return fmt.Errorf("source %s: state: %w", src.ID, err)
 	}
+	h.deps.Metrics.AddArticles(src.ID, "unseen", len(fresh))
+
 	if len(fresh) == 0 {
+		h.persistHTTPCache(ctx, log, src.ID, stagedCache)
 		log.InfoContext(ctx, "source crawled",
-			"fetched", fetched, "fresh", 0, "delivered", 0,
-			"elapsed_ms", time.Since(start).Milliseconds())
+			"fetched", len(articles),
+			"fresh", 0,
+			"delivered", 0,
+			"elapsed_ms", time.Since(start).Milliseconds(),
+		)
 		return nil
 	}
 
-	fresh = h.deps.Enricher.Enrich(ctx, src, fresh)
+	outcome := h.deliverPipeline(ctx, src, fresh)
+	if outcome.commitErr != nil {
+		errStage = "state"
+		return fmt.Errorf("source %s: commit state: %w", src.ID, outcome.commitErr)
+	}
 
-	delivered, deliverErr := h.deliver(ctx, src, fresh)
-
-	if len(delivered) > 0 {
-		if err := h.deps.Deduper.Mark(ctx, delivered); err != nil {
-			// Failing to mark means these articles are republished next
-			// crawl. That is the safe direction, so it is reported and the
-			// crawl continues.
-			deliverErr = errors.Join(deliverErr, fmt.Errorf("mark delivered: %w", err))
-		}
+	// Never advance HTTP cache validators if delivery or state commit aborted early.
+	if !outcome.aborted && ctx.Err() == nil {
+		h.persistHTTPCache(ctx, log, src.ID, stagedCache)
 	}
 
 	log.InfoContext(ctx, "source crawled",
-		"fetched", fetched,
+		"fetched", len(articles),
 		"fresh", len(fresh),
-		"delivered", len(delivered),
+		"delivered", outcome.delivered,
+		"failed", outcome.failedArticles,
 		"elapsed_ms", time.Since(start).Milliseconds(),
 	)
 
-	if deliverErr != nil {
-		return fmt.Errorf("source %s: %w", src.ID, deliverErr)
+	if outcome.failedArticles > 0 {
+		errStage = "deliver"
+		return fmt.Errorf("source %s: %d of %d articles failed delivery", src.ID, outcome.failedArticles, len(fresh))
 	}
 	return nil
 }
 
-// selectFresh asks the deduper which articles are new, in one call, and
-// returns those articles in their original order.
+func (h *Harvester) fetchSource(ctx context.Context, log *slog.Logger, src source.Config) ([]news.Article, *source.HTTPCache, bool, error) {
+	fetcher := h.deps.Fetchers[src.Type]
+	cf, ok := fetcher.(cachedFetcher)
+	if !ok {
+		arts, err := fetcher.Fetch(ctx, src)
+		return arts, nil, false, err
+	}
+
+	var prev *source.HTTPCache
+	cached, err := h.deps.State.GetHTTPCache(ctx, src.ID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, nil, false, err
+		}
+		log.WarnContext(ctx, "load http cache failed, fetching uncached", "error", err)
+	} else if cached != nil {
+		prev = &source.HTTPCache{
+			ETag:          cached.ETag,
+			LastModified:  cached.LastModified,
+			ChildLastMods: cached.ChildLastMods,
+		}
+	}
+
+	res, err := cf.FetchCached(ctx, src, prev)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if res.NotModified {
+		h.deps.Metrics.IncHTTPCache(src.ID, "not_modified")
+		return nil, nil, true, nil
+	}
+
+	h.deps.Metrics.IncHTTPCache(src.ID, "miss")
+	if res.LastModSkips > 0 {
+		h.deps.Metrics.IncHTTPCache(src.ID, "lastmod_skip")
+	}
+
+	staged := res.Cache
+	return res.Articles, &staged, false, nil
+}
+
+func (h *Harvester) persistHTTPCache(ctx context.Context, log *slog.Logger, sourceID string, staged *source.HTTPCache) {
+	if staged == nil || ctx.Err() != nil {
+		return
+	}
+	err := h.deps.State.PutHTTPCache(ctx, sourceID, state.HTTPCache{
+		ETag:          staged.ETag,
+		LastModified:  staged.LastModified,
+		ChildLastMods: staged.ChildLastMods,
+	})
+	if err != nil {
+		log.WarnContext(ctx, "persist http cache failed", "source", sourceID, "error", err)
+	}
+}
+
 func (h *Harvester) selectFresh(ctx context.Context, articles []news.Article) ([]news.Article, error) {
 	ids := make([]string, 0, len(articles))
 	for _, a := range articles {
 		ids = append(ids, a.ID)
 	}
 
-	unseen, err := h.deps.Deduper.Unseen(ctx, ids)
+	unseen, err := h.deps.State.Unseen(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -298,64 +391,224 @@ func (h *Harvester) selectFresh(ctx context.Context, articles []news.Article) ([
 	return fresh, nil
 }
 
-// deliver sends each article to every sink and returns the IDs that every
-// sink accepted. An article that only some sinks accepted is deliberately
-// not in that list: marking it would mean the failing sink never sees it
-// again. Redelivering to the sinks that succeeded is the cheaper mistake.
-//
-// Articles are delivered concurrently, up to DeliveryConcurrency at once.
-// Sinks are required to be safe for concurrent use, and this is what lets
-// a batching sink such as Pub/Sub see more than one message at a time.
-// The returned IDs stay in article order regardless of the order in which
-// deliveries complete, because each result is written to its own slot
-// rather than appended as it finishes.
-//
-// errgroup.WithContext is deliberately not used, for the same reason
-// RunOnce avoids it: one article's sink failure must not cancel the
-// deliveries already in flight beside it.
-//
-// The returned error is a count, not a join of every article's failure:
-// Fanout.Send already logs the per-sink detail at the point of failure, so
-// joining it again here would, under a sustained outage, repeat that same
-// detail once per article into a single log line with no cap on its
-// length. A summary is everything runSource's caller needs to know that
-// this source had a problem.
-func (h *Harvester) deliver(ctx context.Context, src source.Config, articles []news.Article) ([]string, error) {
-	accepted := make([]bool, len(articles))
-	attempted := 0
+func (h *Harvester) deliverPipeline(ctx context.Context, src source.Config, fresh []news.Article) pipelineOutcome {
+	batchCap := min(defaultDeliveryBatchSize, h.deps.DeliveryConcurrency)
 
-	var g errgroup.Group
-	g.SetLimit(h.deps.DeliveryConcurrency)
-
-	for i, art := range articles {
-		if ctx.Err() != nil {
-			break
-		}
-		attempted++
-		g.Go(func() error {
-			accepted[i] = h.deps.Sinks.Send(ctx, news.NewEvent(src.ID, src.Name, art)).OK()
-			return nil
-		})
+	if !src.ShouldEnrich() {
+		return h.deliverSliceBatched(ctx, src, fresh, batchCap)
 	}
-	// The goroutines never return an error, so Wait cannot fail.
-	_ = g.Wait()
 
-	// Only what was actually dispatched is judged. A context cancelled
-	// part-way leaves the rest of the batch unattempted, and reporting
-	// those as delivery failures would turn every shutdown into a crawl
-	// error.
-	delivered := make([]string, 0, attempted)
-	failed := 0
-	for i, art := range articles[:attempted] {
-		if accepted[i] {
-			delivered = append(delivered, art.ID)
+	se, isStream := h.deps.Enricher.(streamEnricher)
+	if !isStream {
+		enriched := h.deps.Enricher.Enrich(ctx, src, fresh)
+		h.deps.Metrics.AddArticles(src.ID, "enriched", len(enriched))
+		return h.deliverSliceBatched(ctx, src, enriched, batchCap)
+	}
+
+	return h.deliverStreamed(ctx, src, fresh, se, batchCap)
+}
+
+func (h *Harvester) deliverSliceBatched(ctx context.Context, src source.Config, arts []news.Article, batchCap int) pipelineOutcome {
+	var total pipelineOutcome
+	for start := 0; start < len(arts); start += batchCap {
+		if ctx.Err() != nil {
+			total.aborted = true
+			return total
+		}
+
+		end := min(start+batchCap, len(arts))
+		res := h.deliverAndCommitBatch(ctx, src, arts[start:end])
+		total.delivered += res.delivered
+		total.failedArticles += res.failedArticles
+		if res.aborted {
+			total.aborted = true
+		}
+		if res.commitErr != nil {
+			total.commitErr = res.commitErr
+			return total
+		}
+	}
+	return total
+}
+
+func (h *Harvester) deliverStreamed(ctx context.Context, src source.Config, fresh []news.Article, se streamEnricher, batchCap int) pipelineOutcome {
+	workerCount := min(h.deps.ArticleConcurrency, len(fresh))
+	enrichedCh := make(chan news.Article, max(batchCap*2, workerCount*2))
+	streamCtx, stopStream := context.WithCancel(ctx)
+	defer stopStream()
+
+	var outcome pipelineOutcome
+	var pipeline errgroup.Group
+
+	pipeline.Go(func() error {
+		defer close(enrichedCh)
+
+		var eg errgroup.Group
+		eg.SetLimit(workerCount)
+
+		for _, art := range fresh {
+			if streamCtx.Err() != nil {
+				break
+			}
+			eg.Go(func() error {
+				enriched := se.EnrichOne(streamCtx, src, art)
+				h.deps.Metrics.AddArticles(src.ID, "enriched", 1)
+				select {
+				case enrichedCh <- enriched:
+				case <-streamCtx.Done():
+				}
+				return nil
+			})
+		}
+		_ = eg.Wait() // EnrichOne workers record no returned error; cancellation flows through streamCtx.
+		return nil
+	})
+
+	pipeline.Go(func() error {
+		defer stopStream()
+
+		batch := make([]news.Article, 0, batchCap)
+		for {
+			first, ok := <-enrichedCh
+			if !ok {
+				break
+			}
+			if ctx.Err() != nil {
+				outcome.aborted = true
+				stopStream()
+				break
+			}
+
+			batch = append(batch[:0], first)
+			coalesceBatch(enrichedCh, &batch, batchCap)
+
+			res := h.deliverAndCommitBatch(ctx, src, batch)
+			outcome.delivered += res.delivered
+			outcome.failedArticles += res.failedArticles
+			if res.aborted {
+				outcome.aborted = true
+			}
+			if res.commitErr != nil {
+				outcome.commitErr = res.commitErr
+				stopStream()
+				break
+			}
+		}
+		return nil
+	})
+
+	_ = pipeline.Wait() // Producer and consumer record failures on outcome directly.
+	return outcome
+}
+
+// coalesceBatch performs non-blocking drains on ch until batchCap items are
+// collected or ch is momentarily empty, avoiding timer goroutine overhead.
+func coalesceBatch(ch <-chan news.Article, batch *[]news.Article, batchCap int) {
+	for len(*batch) < batchCap {
+		select {
+		case next, ok := <-ch:
+			if !ok {
+				return
+			}
+			*batch = append(*batch, next)
+		default:
+			return
+		}
+	}
+}
+
+func (h *Harvester) deliverAndCommitBatch(ctx context.Context, src source.Config, batch []news.Article) pipelineOutcome {
+	var out pipelineOutcome
+	encs := make([]news.EncodedEvent, 0, len(batch))
+
+	for _, art := range batch {
+		enc, err := news.EncodeEvent(news.NewEvent(src.ID, src.Name, art))
+		if err != nil {
+			h.deps.Log.ErrorContext(ctx, "encode event failed", "source", src.ID, "article_id", art.ID, "error", err)
+			out.failedArticles++
 			continue
 		}
-		failed++
+		encs = append(encs, enc)
+	}
+	if len(encs) == 0 {
+		return out
 	}
 
-	if failed > 0 {
-		return delivered, fmt.Errorf("%d of %d articles failed delivery", failed, len(articles))
+	results := h.deps.Sinks.SendBatch(ctx, encs)
+
+	now := h.deps.Clock()
+	commitBatch := state.CommitBatch{
+		SeenIDs: make([]string, 0, len(encs)),
 	}
-	return delivered, nil
+
+	for i, res := range results {
+		enc := encs[i]
+		for _, sinkID := range res.Delivered {
+			h.deps.Metrics.IncSinkDelivery(sinkID, "ok", 1)
+		}
+
+		// Shutdown cancellation while no sink accepted the message leaves it
+		// unseen instead of polluting the outbox with cancellation errors.
+		if len(res.Delivered) == 0 && ctx.Err() != nil && allCanceledErrors(res.Failed) {
+			out.aborted = true
+			continue
+		}
+
+		commitBatch.SeenIDs = append(commitBatch.SeenIDs, enc.Event.Article.ID)
+		if res.OK() {
+			out.delivered++
+			continue
+		}
+
+		out.failedArticles++
+		for sinkID := range res.Failed {
+			h.deps.Metrics.IncSinkDelivery(sinkID, "error", 1)
+			attempt := 1
+			delay := outboxRetryDelay(enc.Event.Article.ID, sinkID, attempt)
+			commitBatch.FailedEntries = append(commitBatch.FailedEntries, state.OutboxEntry{
+				ArticleID:     enc.Event.Article.ID,
+				SinkID:        sinkID,
+				Payload:       enc.JSON,
+				Attempts:      attempt,
+				NextAttemptAt: now.Add(delay),
+				ExpiresAt:     now.Add(h.deps.OutboxMaxAge),
+				CreatedAt:     now,
+			})
+		}
+	}
+
+	h.deps.Metrics.AddArticles(src.ID, "delivered", out.delivered)
+
+	if len(commitBatch.SeenIDs) == 0 && len(commitBatch.FailedEntries) == 0 {
+		return out
+	}
+
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.deps.ShutdownTimeout)
+	defer cancel()
+
+	if err := h.deps.State.Commit(commitCtx, commitBatch); err != nil {
+		out.commitErr = err
+	}
+	return out
+}
+
+func allCanceledErrors(failed map[string]error) bool {
+	if len(failed) == 0 {
+		return false
+	}
+	for _, err := range failed {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return false
+		}
+	}
+	return true
+}
+
+func jitterHash(parts ...string) uint32 {
+	h := fnv.New32a()
+	for _, p := range parts {
+		_, _ = h.Write([]byte(p))
+		_, _ = h.Write([]byte{0})
+	}
+	return h.Sum32()
 }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -19,11 +20,11 @@ import (
 	"github.com/joho/godotenv"
 )
 
-// Dedupe backend names accepted by DEDUPE_BACKEND.
+// State backend names accepted by STATE_BACKEND.
 const (
-	DedupeBolt  = "bolt"
-	DedupeRedis = "redis"
-	DedupeNone  = "none"
+	StateBolt  = "bolt"
+	StateRedis = "redis"
+	StateNone  = "none"
 )
 
 // Config is the harvester's runtime configuration.
@@ -39,10 +40,12 @@ type Config struct {
 	SourcesFile string
 	SinksFile   string
 
-	// CrawlInterval is how often the full source list is crawled.
+	// CrawlInterval is how often each source is crawled by default.
 	CrawlInterval time.Duration
 	// SourceConcurrency bounds how many sources are crawled at once.
 	SourceConcurrency int
+	// IndexConcurrency bounds concurrent child sitemap fetches per index.
+	IndexConcurrency int
 	// ArticleConcurrency bounds in-flight metadata scrapes per source.
 	ArticleConcurrency int
 	// DeliveryConcurrency bounds in-flight sink deliveries per source.
@@ -50,23 +53,33 @@ type Config struct {
 	// PerHostRPS caps requests per second to any single host.
 	PerHostRPS float64
 
-	// DedupeBackend is DedupeBolt or DedupeNone.
-	DedupeBackend string
-	// DedupePath is the bbolt file, required when the backend is bolt.
-	DedupePath string
-	// DedupeRedisURL addresses the Redis instance, required when the
-	// backend is redis. It routinely carries a password, so no error in
-	// this service ever quotes it.
-	DedupeRedisURL string
-	// DedupeTTL is how long an article ID is remembered.
-	DedupeTTL time.Duration
-	// DedupeCleanupInterval is how often expired IDs are swept.
-	DedupeCleanupInterval time.Duration
+	// StateBackend selects the persistent state store: bolt, redis, or none.
+	StateBackend string
+	// StatePath is the bbolt database file when StateBackend is bolt.
+	StatePath string
+	// StateRedisURL addresses Redis when StateBackend is redis. It routinely
+	// carries a password, so no error or log in this service ever quotes it.
+	StateRedisURL string
+	// StateTTL is how long delivered article IDs remain marked as seen.
+	StateTTL time.Duration
+	// StateCleanupInterval is how often expired Bolt entries are swept.
+	StateCleanupInterval time.Duration
+
+	// OutboxMaxAge bounds how long failed sink deliveries remain queued.
+	OutboxMaxAge time.Duration
+	// OutboxMaxAttempts caps delivery retries per outbox item.
+	OutboxMaxAttempts int
 
 	// FetchTimeout bounds one sitemap request.
 	FetchTimeout time.Duration
 	// ScrapeTimeout bounds one article metadata request.
 	ScrapeTimeout time.Duration
+	// ShutdownTimeout bounds graceful state and sink drain on exit.
+	ShutdownTimeout time.Duration
+
+	// AdminAddr is the listen address for /healthz, /readyz, and /metrics.
+	// An empty value disables the admin HTTP server.
+	AdminAddr string
 }
 
 // Load reads configuration from the environment and validates it.
@@ -86,41 +99,41 @@ func Load() (*Config, error) {
 		Env:           env("APP_ENV", "development"),
 		SourcesFile:   envIfSetElseDefault("SOURCES_FILE", "./configs/sources.yaml"),
 		SinksFile:     envIfSetElseDefault("SINKS_FILE", "./configs/sinks.yaml"),
-		DedupeBackend: strings.ToLower(env("DEDUPE_BACKEND", DedupeBolt)),
-		DedupePath:    envIfSetElseDefault("DEDUPE_PATH", "./data/dedupe.db"),
-		// No default: an unset URL is only a problem for the redis
-		// backend, and Validate is where that is decided.
-		DedupeRedisURL: env("DEDUPE_REDIS_URL", ""),
+		StateBackend:  strings.ToLower(env("STATE_BACKEND", StateBolt)),
+		StatePath:     envIfSetElseDefault("STATE_PATH", "./data/state.db"),
+		StateRedisURL: env("STATE_REDIS_URL", ""),
+		AdminAddr:     envIfSetElseDefault("ADMIN_ADDR", "127.0.0.1:8080"),
 	}
 
 	get(func() (err error) { cfg.LogLevel, err = envLevel("LOG_LEVEL", slog.LevelInfo); return })
 	get(func() (err error) { cfg.CrawlInterval, err = envDuration("CRAWL_INTERVAL", 15*time.Minute); return })
 	get(func() (err error) { cfg.SourceConcurrency, err = envInt("SOURCE_CONCURRENCY", 8); return })
+	get(func() (err error) { cfg.IndexConcurrency, err = envInt("INDEX_CONCURRENCY", 4); return })
 	get(func() (err error) { cfg.ArticleConcurrency, err = envInt("ARTICLE_CONCURRENCY", 10); return })
 	get(func() (err error) { cfg.DeliveryConcurrency, err = envInt("DELIVERY_CONCURRENCY", 8); return })
 	get(func() (err error) { cfg.PerHostRPS, err = envFloat("PER_HOST_RPS", 2); return })
-	get(func() (err error) { cfg.DedupeTTL, err = envDuration("DEDUPE_TTL", 120*time.Hour); return })
+	get(func() (err error) { cfg.StateTTL, err = envDuration("STATE_TTL", 120*time.Hour); return })
 	get(func() (err error) {
-		cfg.DedupeCleanupInterval, err = envDuration("DEDUPE_CLEANUP_INTERVAL", 12*time.Hour)
+		cfg.StateCleanupInterval, err = envDuration("STATE_CLEANUP_INTERVAL", 12*time.Hour)
 		return
 	})
+	get(func() (err error) { cfg.OutboxMaxAge, err = envDuration("OUTBOX_MAX_AGE", 24*time.Hour); return })
+	get(func() (err error) { cfg.OutboxMaxAttempts, err = envInt("OUTBOX_MAX_ATTEMPTS", 10); return })
 	get(func() (err error) { cfg.FetchTimeout, err = envDuration("FETCH_TIMEOUT", 30*time.Second); return })
 	get(func() (err error) { cfg.ScrapeTimeout, err = envDuration("SCRAPE_TIMEOUT", 15*time.Second); return })
+	get(func() (err error) { cfg.ShutdownTimeout, err = envDuration("SHUTDOWN_TIMEOUT", 10*time.Second); return })
 
 	parseErr := errors.Join(errs...)
-	// Validate runs even when parsing failed, so an operator sees every
-	// problem in one pass. Failed parses leave their field at the default,
-	// which is valid, so Validate does not pile a spurious complaint on top
-	// of the parse error for the same variable.
+	// Validate runs even when parsing failed so operators see every problem in
+	// one pass. Failed parses keep their valid default to avoid noise.
 	if err := errors.Join(parseErr, cfg.Validate()); err != nil {
 		return nil, err
 	}
+
 	return cfg, nil
 }
 
-// Validate reports every problem with the configuration at once, so a
-// misconfigured deployment is fixed in one pass rather than one restart
-// per mistake. It is also what the validate subcommand calls.
+// Validate reports every problem with the configuration at once.
 func (c *Config) Validate() error {
 	var errs []error
 
@@ -135,6 +148,9 @@ func (c *Config) Validate() error {
 	}
 	if c.SourceConcurrency < 1 {
 		errs = append(errs, errors.New("SOURCE_CONCURRENCY must be at least 1"))
+	}
+	if c.IndexConcurrency < 1 {
+		errs = append(errs, errors.New("INDEX_CONCURRENCY must be at least 1"))
 	}
 	if c.ArticleConcurrency < 1 {
 		errs = append(errs, errors.New("ARTICLE_CONCURRENCY must be at least 1"))
@@ -151,37 +167,72 @@ func (c *Config) Validate() error {
 	if c.ScrapeTimeout <= 0 {
 		errs = append(errs, errors.New("SCRAPE_TIMEOUT must be positive"))
 	}
-
-	switch c.DedupeBackend {
-	case DedupeNone:
-	case DedupeBolt:
-		if strings.TrimSpace(c.DedupePath) == "" {
-			errs = append(errs, errors.New("DEDUPE_PATH is required when DEDUPE_BACKEND is bolt"))
-		}
-		if c.DedupeTTL <= 0 {
-			errs = append(errs, errors.New("DEDUPE_TTL must be positive"))
-		}
-		if c.DedupeCleanupInterval <= 0 {
-			errs = append(errs, errors.New("DEDUPE_CLEANUP_INTERVAL must be positive"))
-		}
-	case DedupeRedis:
-		if strings.TrimSpace(c.DedupeRedisURL) == "" {
-			errs = append(errs, errors.New("DEDUPE_REDIS_URL is required when DEDUPE_BACKEND is redis"))
-		}
-		if c.DedupeTTL <= 0 {
-			errs = append(errs, errors.New("DEDUPE_TTL must be positive"))
-		}
-		// DEDUPE_CLEANUP_INTERVAL is deliberately not checked: Redis
-		// expires keys itself, so this backend has no sweeper to schedule.
-	default:
-		errs = append(errs, fmt.Errorf("DEDUPE_BACKEND %q is not supported (use %q, %q or %q)",
-			c.DedupeBackend, DedupeBolt, DedupeRedis, DedupeNone))
+	if c.ShutdownTimeout <= 0 {
+		errs = append(errs, errors.New("SHUTDOWN_TIMEOUT must be positive"))
 	}
+
+	if err := validateAdminAddr(c.AdminAddr); err != nil {
+		errs = append(errs, err)
+	}
+
+	errs = append(errs, validateState(c)...)
 
 	return errors.Join(errs...)
 }
 
-// env returns the trimmed value of key, or fallback when it is unset or blank.
+func validateAdminAddr(addr string) error {
+	if addr == "" {
+		return nil
+	}
+
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("ADMIN_ADDR %q must be host:port or :port: %w", addr, err)
+	}
+
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("ADMIN_ADDR %q has invalid port %q", addr, portStr)
+	}
+
+	return nil
+}
+
+func validateState(c *Config) []error {
+	var errs []error
+
+	switch c.StateBackend {
+	case StateNone:
+		return nil
+	case StateBolt:
+		if strings.TrimSpace(c.StatePath) == "" {
+			errs = append(errs, errors.New("STATE_PATH is required when STATE_BACKEND is bolt"))
+		}
+		if c.StateCleanupInterval <= 0 {
+			errs = append(errs, errors.New("STATE_CLEANUP_INTERVAL must be positive"))
+		}
+	case StateRedis:
+		if strings.TrimSpace(c.StateRedisURL) == "" {
+			errs = append(errs, errors.New("STATE_REDIS_URL is required when STATE_BACKEND is redis"))
+		}
+	default:
+		return []error{fmt.Errorf("STATE_BACKEND %q is not supported (use %q, %q or %q)",
+			c.StateBackend, StateBolt, StateRedis, StateNone)}
+	}
+
+	if c.StateTTL <= 0 {
+		errs = append(errs, errors.New("STATE_TTL must be positive"))
+	}
+	if c.OutboxMaxAge <= 0 {
+		errs = append(errs, errors.New("OUTBOX_MAX_AGE must be positive"))
+	}
+	if c.OutboxMaxAttempts < 1 {
+		errs = append(errs, errors.New("OUTBOX_MAX_ATTEMPTS must be at least 1"))
+	}
+
+	return errs
+}
+
 func env(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
@@ -189,59 +240,56 @@ func env(key, fallback string) string {
 	return fallback
 }
 
-// envIfSetElseDefault returns the trimmed value of key if set, or the default
-// if the env var is not set. This lets us distinguish between unset (use default)
-// and explicitly empty (validation will catch it).
 func envIfSetElseDefault(key, defaultVal string) string {
 	v, ok := os.LookupEnv(key)
 	if !ok {
-		// env var not set, use default
 		return defaultVal
 	}
-	// env var is set (even if empty), trim and return
 	return strings.TrimSpace(v)
 }
 
-// envDuration parses key as a Go duration string such as "15m" or "90s".
 func envDuration(key string, fallback time.Duration) (time.Duration, error) {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw == "" {
 		return fallback, nil
 	}
+
 	d, err := time.ParseDuration(raw)
 	if err != nil {
 		return fallback, fmt.Errorf("%s: %q is not a duration such as 15m or 90s", key, raw)
 	}
+
 	return d, nil
 }
 
-// envInt parses key as a base-10 integer.
 func envInt(key string, fallback int) (int, error) {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw == "" {
 		return fallback, nil
 	}
+
 	n, err := strconv.Atoi(raw)
 	if err != nil {
 		return fallback, fmt.Errorf("%s: %q is not an integer", key, raw)
 	}
+
 	return n, nil
 }
 
-// envFloat parses key as a floating-point number.
 func envFloat(key string, fallback float64) (float64, error) {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw == "" {
 		return fallback, nil
 	}
+
 	f, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
 		return fallback, fmt.Errorf("%s: %q is not a number", key, raw)
 	}
+
 	return f, nil
 }
 
-// envLevel parses key as a slog level name.
 func envLevel(key string, fallback slog.Level) (slog.Level, error) {
 	raw := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
 	switch raw {

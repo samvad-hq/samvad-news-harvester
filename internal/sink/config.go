@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/config"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/config"
 )
 
 // Sink types accepted by the type field.
@@ -54,10 +54,12 @@ type HTTPConfig struct {
 	URL     string            `yaml:"url" json:"url"`
 	Method  string            `yaml:"method" json:"method"`
 	Timeout time.Duration     `yaml:"timeout" json:"timeout"`
+	Batch   bool              `yaml:"batch" json:"batch"`
 	Headers map[string]string `yaml:"headers" json:"headers"`
 }
 
-// SQSConfig configures an AWS SQS sink.
+// SQSConfig configures an AWS SQS sink. When both static credential fields are
+// omitted, NewSQS falls back to the AWS SDK default credential chain (IAM).
 type SQSConfig struct {
 	QueueURL        string `yaml:"queue_url" json:"queue_url"`
 	Region          string `yaml:"region" json:"region"`
@@ -65,7 +67,8 @@ type SQSConfig struct {
 	SecretAccessKey string `yaml:"secret_access_key" json:"secret_access_key"`
 }
 
-// SNSConfig configures an AWS SNS sink.
+// SNSConfig configures an AWS SNS sink. When both static credential fields are
+// omitted, NewSNS falls back to the AWS SDK default credential chain (IAM).
 type SNSConfig struct {
 	TopicARN        string `yaml:"topic_arn" json:"topic_arn"`
 	Region          string `yaml:"region" json:"region"`
@@ -145,24 +148,38 @@ func validateSQS(cfg *SQSConfig) []error {
 	if cfg == nil {
 		return []error{errors.New("sqs block is required for an aws-sqs sink")}
 	}
-	return requireFields(map[string]string{
-		"sqs.queue_url":         cfg.QueueURL,
-		"sqs.region":            cfg.Region,
-		"sqs.access_key_id":     cfg.AccessKeyID,
-		"sqs.secret_access_key": cfg.SecretAccessKey,
+	errs := requireFields(map[string]string{
+		"sqs.queue_url": cfg.QueueURL,
+		"sqs.region":    cfg.Region,
 	})
+	return append(errs, validateAWSAuth("sqs", cfg.AccessKeyID, cfg.SecretAccessKey)...)
 }
 
 func validateSNS(cfg *SNSConfig) []error {
 	if cfg == nil {
 		return []error{errors.New("sns block is required for an aws-sns sink")}
 	}
-	return requireFields(map[string]string{
-		"sns.topic_arn":         cfg.TopicARN,
-		"sns.region":            cfg.Region,
-		"sns.access_key_id":     cfg.AccessKeyID,
-		"sns.secret_access_key": cfg.SecretAccessKey,
+	errs := requireFields(map[string]string{
+		"sns.topic_arn": cfg.TopicARN,
+		"sns.region":    cfg.Region,
 	})
+	return append(errs, validateAWSAuth("sns", cfg.AccessKeyID, cfg.SecretAccessKey)...)
+}
+
+// validateAWSAuth allows omitting both static keys so the AWS SDK falls back
+// to the default credential chain (IAM roles, env, shared profile), while still
+// rejecting half-configured static key pairs.
+func validateAWSAuth(prefix, keyID, secret string) []error {
+	hasKey := strings.TrimSpace(keyID) != ""
+	hasSecret := strings.TrimSpace(secret) != ""
+	switch {
+	case hasKey && !hasSecret:
+		return []error{fmt.Errorf("%s.secret_access_key is required when %s.access_key_id is set", prefix, prefix)}
+	case !hasKey && hasSecret:
+		return []error{fmt.Errorf("%s.access_key_id is required when %s.secret_access_key is set", prefix, prefix)}
+	default:
+		return nil
+	}
 }
 
 func validatePubSub(cfg *PubSubConfig) []error {
@@ -228,6 +245,22 @@ func sanitize(c Config) Config {
 		}
 		h.Headers = trimHeaders(h.Headers)
 		c.HTTP = &h
+	}
+	if c.SQS != nil {
+		q := *c.SQS
+		q.QueueURL = strings.TrimSpace(q.QueueURL)
+		q.Region = strings.TrimSpace(q.Region)
+		q.AccessKeyID = strings.TrimSpace(q.AccessKeyID)
+		q.SecretAccessKey = strings.TrimSpace(q.SecretAccessKey)
+		c.SQS = &q
+	}
+	if c.SNS != nil {
+		n := *c.SNS
+		n.TopicARN = strings.TrimSpace(n.TopicARN)
+		n.Region = strings.TrimSpace(n.Region)
+		n.AccessKeyID = strings.TrimSpace(n.AccessKeyID)
+		n.SecretAccessKey = strings.TrimSpace(n.SecretAccessKey)
+		c.SNS = &n
 	}
 	return c
 }

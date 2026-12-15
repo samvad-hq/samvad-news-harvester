@@ -2,6 +2,7 @@ package source_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -12,11 +13,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/httpx"
-	"github.com/samvad-hq/samvad-news-harvester/internal/source"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/httpx"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/source"
 	"github.com/stretchr/testify/require"
 )
 
@@ -66,7 +68,6 @@ func TestFetchBuildsArticles(t *testing.T) {
 	require.Len(t, got, 1)
 
 	a := got[0]
-	require.Equal(t, "test", a.SourceID)
 	require.Equal(t, "Headline", a.Title)
 	require.Equal(t, "https://pub.example/story", a.URL, "the utm parameter is canonicalised away")
 	require.Equal(t, "https://pub.example/story?utm_source=x", a.OriginalURL)
@@ -434,4 +435,150 @@ func TestFetchAgainstRecordedFixtures(t *testing.T) {
 				"only %d of %d articles carry a publish date — news:publication_date may have moved", withDate, len(got))
 		})
 	}
+}
+
+func TestFetchCachedHandles304AndLastModSkipAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	var child1Hits atomic.Int32
+	var child2Hits atomic.Int32
+
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	mux.HandleFunc("/index.xml", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"idx-v2"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		base := "http://" + r.Host
+		w.Header().Set("ETag", `"idx-v1"`)
+		_, _ = fmt.Fprintf(w, `<sitemapindex>
+			<sitemap><loc>%s/c1.xml</loc><lastmod>2026-12-01T00:00:00Z</lastmod></sitemap>
+			<sitemap><loc>%s/c2.xml</loc><lastmod>2026-12-01T00:00:00Z</lastmod></sitemap>
+		</sitemapindex>`, base, base)
+	})
+	mux.HandleFunc("/c1.xml", func(w http.ResponseWriter, _ *http.Request) {
+		child1Hits.Add(1)
+		_, _ = io.WriteString(w, `<urlset><url><loc>https://pub.example/one</loc></url></urlset>`)
+	})
+	mux.HandleFunc("/c2.xml", func(w http.ResponseWriter, _ *http.Request) {
+		child2Hits.Add(1)
+		_, _ = io.WriteString(w, `<urlset><url><loc>https://pub.example/two</loc></url></urlset>`)
+	})
+
+	clients := httpx.NewProxyCache(5*time.Second, httpx.DefaultMaxBodyBytes, httpx.WithPrivateNetworksAllowed())
+	fetcher := source.NewSitemap(clients, testLogger(), source.WithIndexConcurrency(2))
+	src := testSource(t, srv.URL+"/index.xml")
+
+	res1, err := fetcher.FetchCached(t.Context(), src, nil)
+	require.NoError(t, err)
+	require.False(t, res1.NotModified)
+	require.Len(t, res1.Articles, 2)
+	require.Equal(t, int32(1), child1Hits.Load())
+	require.Equal(t, int32(1), child2Hits.Load())
+
+	// Next crawl: root ETag changed, c1 lastmod unchanged -> c1 skipped, c2 fetched.
+	mux.HandleFunc("/index2.xml", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"idx-v2"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"idx-v2"`)
+		_, _ = fmt.Fprintf(w, `<sitemapindex>
+			<sitemap><loc>%s/c1.xml</loc><lastmod>2026-12-01T00:00:00Z</lastmod></sitemap>
+			<sitemap><loc>%s/c2.xml</loc><lastmod>2026-12-02T00:00:00Z</lastmod></sitemap>
+		</sitemapindex>`, srv.URL, srv.URL)
+	})
+	src2 := testSource(t, srv.URL+"/index2.xml")
+	res2, err := fetcher.FetchCached(t.Context(), src2, &res1.Cache)
+	require.NoError(t, err)
+	require.Equal(t, 1, res2.LastModSkips)
+	require.Len(t, res2.Articles, 1)
+	require.Equal(t, int32(1), child1Hits.Load())
+	require.Equal(t, int32(2), child2Hits.Load())
+
+	// Third crawl: ETag matches -> 304 Not Modified skips XML decode completely.
+	res3, err := fetcher.FetchCached(t.Context(), src2, &res2.Cache)
+	require.NoError(t, err)
+	require.True(t, res3.NotModified)
+	require.Empty(t, res3.Articles)
+}
+
+func TestFetchGzippedSitemapAndCapDecompressedBomb(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid xml.gz", func(t *testing.T) {
+		t.Parallel()
+
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		_, err := io.WriteString(gz, `<urlset><url><loc>https://pub.example/gz-story</loc></url></urlset>`)
+		require.NoError(t, err)
+		require.NoError(t, gz.Close())
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write(buf.Bytes())
+		}))
+		defer srv.Close()
+
+		got, err := newFetcher().Fetch(t.Context(), testSource(t, srv.URL+"/sitemap.xml.gz"))
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, "https://pub.example/gz-story", got[0].URL)
+	})
+
+	t.Run("xml.gz already gunzipped via Content-Encoding does not double-gunzip", func(t *testing.T) {
+		t.Parallel()
+
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		_, err := io.WriteString(gz, `<urlset><url><loc>https://pub.example/encoded-gz</loc></url></urlset>`)
+		require.NoError(t, err)
+		require.NoError(t, gz.Close())
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(buf.Bytes())
+		}))
+		defer srv.Close()
+
+		got, err := newFetcher().Fetch(t.Context(), testSource(t, srv.URL+"/sitemap.xml.gz"))
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, "https://pub.example/encoded-gz", got[0].URL)
+	})
+
+	t.Run("oversized gzip bomb is bounded", func(t *testing.T) {
+		t.Parallel()
+
+		var bigXML strings.Builder
+		bigXML.WriteString(`<urlset>`)
+		for i := range 200 {
+			fmt.Fprintf(&bigXML, `<url><loc>https://pub.example/%d-%s</loc></url>`, i, strings.Repeat("a", 200))
+		}
+		bigXML.WriteString(`</urlset>`)
+
+		var compressed bytes.Buffer
+		gz := gzip.NewWriter(&compressed)
+		_, err := io.WriteString(gz, bigXML.String())
+		require.NoError(t, err)
+		require.NoError(t, gz.Close())
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write(compressed.Bytes())
+		}))
+		defer srv.Close()
+
+		clients := httpx.NewProxyCache(5*time.Second, 4096, httpx.WithPrivateNetworksAllowed())
+		fetcher := source.NewSitemap(clients, testLogger(), source.WithMaxDecompressedBytes(2048))
+
+		_, err = fetcher.Fetch(t.Context(), testSource(t, srv.URL+"/bomb.xml.gz"))
+		require.Error(t, err)
+		require.ErrorContains(t, err, "decompressed size cap")
+	})
 }

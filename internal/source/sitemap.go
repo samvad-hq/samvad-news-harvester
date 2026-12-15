@@ -1,206 +1,471 @@
 package source
 
 import (
+	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/httpx"
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/httpx"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
+	"golang.org/x/net/publicsuffix"
+	"golang.org/x/sync/errgroup"
 )
 
-// maxIndexDepth bounds how deep a sitemap index chain is followed. Cycles
-// are already caught by the visited set; this guards a pathologically deep
-// but acyclic chain.
-const maxIndexDepth = 4
+const (
+	maxIndexDepth           = 4
+	maxIndexChildren        = 200
+	maxURLsPerSitemap       = 5000
+	defaultIndexConcurrency = 4
+	maxSnippetBytes         = 256
+)
 
-// maxIndexChildren bounds how many children a single sitemap index may
-// list. Depth and cycles are already bounded above; this guards fan-out —
-// an index listing thousands of children would mean thousands of
-// sequential requests inside one Fetch. 200 is well past anything a news
-// publisher's index does.
-const maxIndexChildren = 200
+// HTTPCache holds conditional HTTP validators and sitemap index child
+// lastmod timestamps for a single source across crawls.
+type HTTPCache struct {
+	ETag          string
+	LastModified  string
+	ChildLastMods map[string]int64
+}
 
-// maxURLsPerSitemap bounds how many <url> entries a single sitemap
-// document may contribute. Without this, one oversized document delays
-// every other source's next crawl: RunOnce crawls sources concurrently
-// but is called synchronously from the ticker loop, so a document that
-// takes long enough to enrich pushes the start of the next tick for
-// everyone. jagran alone lists about 2500 <url> entries today, and
-// Google's news sitemap specification caps a single document at 1000, so
-// 5000 is headroom past any compliant publisher rather than a limit one
-// is expected to hit — it exists to bound a pathological or malicious
-// document, not to trim a real one.
-const maxURLsPerSitemap = 5000
+// FetchResult holds the parsed articles, staged cache validators (which callers
+// should persist only after downstream state commits), and cache statistics.
+type FetchResult struct {
+	Articles     []news.Article
+	Cache        HTTPCache
+	NotModified  bool
+	LastModSkips int
+}
 
-// Sitemap fetches news sitemaps. It handles both a plain <urlset> and a
-// <sitemapindex> whose children are fetched in turn.
+// Option configures Sitemap fetcher behavior.
+type Option func(*Sitemap)
+
+// WithIndexConcurrency sets how many sitemap index children are fetched at once.
+func WithIndexConcurrency(n int) Option {
+	return func(s *Sitemap) {
+		if n > 0 {
+			s.indexConcurrency = n
+		}
+	}
+}
+
+// WithHostLimiter attaches a shared rate limiter for sitemap and index requests.
+func WithHostLimiter(limiter *httpx.HostLimiter) Option {
+	return func(s *Sitemap) {
+		s.limiter = limiter
+	}
+}
+
+// WithMaxDecompressedBytes caps decompressed bytes read from .xml.gz sitemaps.
+func WithMaxDecompressedBytes(n int64) Option {
+	return func(s *Sitemap) {
+		if n > 0 {
+			s.maxDecompressedBytes = n
+		}
+	}
+}
+
+// Sitemap fetches news sitemaps using single-pass XML streaming, bounded gzip
+// decompression, conditional HTTP headers, and concurrent index child fetching.
 type Sitemap struct {
-	clients *httpx.ProxyCache
-	log     *slog.Logger
+	clients              *httpx.ProxyCache
+	log                  *slog.Logger
+	limiter              *httpx.HostLimiter
+	indexConcurrency     int
+	maxDecompressedBytes int64
 }
 
-// NewSitemap returns a fetcher that draws clients from the given cache, so
-// a source with a proxy configured egresses through it.
-func NewSitemap(clients *httpx.ProxyCache, log *slog.Logger) *Sitemap {
-	return &Sitemap{clients: clients, log: log}
+// NewSitemap returns a sitemap fetcher using clients and optional settings.
+func NewSitemap(clients *httpx.ProxyCache, log *slog.Logger, opts ...Option) *Sitemap {
+	if log == nil {
+		log = slog.Default()
+	}
+
+	s := &Sitemap{
+		clients:              clients,
+		log:                  log,
+		indexConcurrency:     defaultIndexConcurrency,
+		maxDecompressedBytes: httpx.DefaultMaxBodyBytes,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+
+	return s
 }
 
-// Fetch returns the articles listed by the source's sitemap. Articles are
-// deduplicated by canonical URL within the document, so a publisher listing
-// one story under several spellings yields one article.
+// Fetch returns the articles listed by the source's sitemap without caching.
 func (s *Sitemap) Fetch(ctx context.Context, src Config) ([]news.Article, error) {
+	res, err := s.FetchCached(ctx, src, nil)
+	if err != nil {
+		return nil, err
+	}
+	return res.Articles, nil
+}
+
+// FetchCached fetches src using optional conditional validators from prev and
+// stages updated validators on success.
+func (s *Sitemap) FetchCached(ctx context.Context, src Config, prev *HTTPCache) (FetchResult, error) {
 	if src.Type != TypeNewsSitemap {
-		return nil, fmt.Errorf("source %s: sitemap fetcher cannot handle type %q", src.ID, src.Type)
+		return FetchResult{}, fmt.Errorf("source %s: sitemap fetcher cannot handle type %q", src.ID, src.Type)
 	}
 
 	client, err := s.clients.For(src.Proxy)
 	if err != nil {
-		return nil, fmt.Errorf("source %s: %w", src.ID, err)
+		return FetchResult{}, fmt.Errorf("source %s: %w", src.ID, err)
 	}
 
-	entries, err := s.collect(ctx, client, src, src.URL, make(map[string]struct{}), 0)
-	if err != nil {
-		return nil, err
+	state := &crawlState{
+		client:  client,
+		src:     src,
+		headers: src.Headers.HTTPHeader(),
+		prev:    prev,
+		visited: make(map[string]struct{}),
 	}
-	return s.build(src, entries), nil
+
+	outcome, err := s.collect(ctx, state, src.URL, 0, true)
+	if err != nil {
+		return FetchResult{}, err
+	}
+	if outcome.notModified {
+		return FetchResult{
+			Cache:       cloneHTTPCache(prev),
+			NotModified: true,
+		}, nil
+	}
+
+	return FetchResult{
+		Articles:     s.build(src, outcome.entries),
+		Cache:        outcome.cache,
+		LastModSkips: outcome.lastModSkips,
+	}, nil
 }
 
-// collect walks the sitemap at rawURL, following an index if it finds one.
-func (s *Sitemap) collect(
-	ctx context.Context,
-	client *httpx.Client,
-	src Config,
-	rawURL string,
-	visited map[string]struct{},
-	depth int,
-) ([]urlEntry, error) {
+type crawlState struct {
+	client  *httpx.Client
+	src     Config
+	headers http.Header
+	prev    *HTTPCache
+
+	mu      sync.Mutex
+	visited map[string]struct{}
+}
+
+func (c *crawlState) markVisited(rawURL string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if _, seen := c.visited[rawURL]; seen {
+		return false
+	}
+	c.visited[rawURL] = struct{}{}
+	return true
+}
+
+type collectOutcome struct {
+	entries      []urlEntry
+	cache        HTTPCache
+	notModified  bool
+	lastModSkips int
+}
+
+func (s *Sitemap) collect(ctx context.Context, state *crawlState, rawURL string, depth int, isRoot bool) (collectOutcome, error) {
 	if depth > maxIndexDepth {
 		s.log.WarnContext(ctx, "sitemap index nested deeper than the limit",
-			"source", src.ID, "url", rawURL, "max_depth", maxIndexDepth)
-		return nil, nil
+			"source", state.src.ID, "url", rawURL, "max_depth", maxIndexDepth)
+		return collectOutcome{}, nil
 	}
-	if _, seen := visited[rawURL]; seen {
-		return nil, nil
+	if !state.markVisited(rawURL) {
+		return collectOutcome{}, nil
 	}
-	visited[rawURL] = struct{}{}
 
-	body, err := s.get(ctx, client, src, rawURL)
+	var opts httpx.RequestOptions
+	opts.Headers = state.headers
+	if isRoot && state.prev != nil {
+		opts.IfNoneMatch = state.prev.ETag
+		opts.IfModifiedSince = state.prev.LastModified
+	}
+
+	doc, validators, notModified, err := s.fetchAndDecode(ctx, state, rawURL, opts)
 	if err != nil {
-		return nil, err
+		return collectOutcome{}, err
+	}
+	if notModified {
+		return collectOutcome{notModified: true}, nil
 	}
 
-	// Identify the root element before deciding how to parse. Without this,
-	// encoding/xml happily decodes an HTML challenge page or an RSS/Atom
-	// feed into a struct with no matching children — indistinguishable from
-	// a genuinely empty sitemap, so a blocked or misconfigured source would
-	// otherwise report zero articles and no error, forever.
-	kind, root, err := rootKind(body)
-	if err != nil {
-		return nil, fmt.Errorf("source %s: decode %s: %w", src.ID, rawURL, err)
-	}
-
-	switch kind {
+	switch doc.kind {
 	case kindURLSet:
-		entries, err := parseURLSet(body)
-		if err != nil {
-			return nil, fmt.Errorf("source %s: decode sitemap %s: %w", src.ID, rawURL, err)
-		}
-		if len(entries) > maxURLsPerSitemap {
+		if doc.urlsTruncated {
 			s.log.WarnContext(ctx, "sitemap document exceeds the per-document url cap and was truncated",
-				"source", src.ID, "url", rawURL, "urls", len(entries), "max_urls", maxURLsPerSitemap)
-			entries = entries[:maxURLsPerSitemap]
+				"source", state.src.ID, "url", rawURL, "max_urls", maxURLsPerSitemap)
 		}
-		return entries, nil
+		return collectOutcome{
+			entries: doc.urls,
+			cache:   validators,
+		}, nil
+
 	case kindIndex:
-		return s.collectIndex(ctx, client, src, rawURL, body, visited, depth)
+		return s.collectIndex(ctx, state, rawURL, doc.children, doc.childrenTruncated, validators, depth)
+
 	default:
-		return nil, fmt.Errorf("source %s: %s is not a sitemap: root element is <%s>", src.ID, rawURL, root)
+		return collectOutcome{}, fmt.Errorf("source %s: %s is not a sitemap: root element is <%s>", state.src.ID, rawURL, doc.root)
 	}
 }
 
-// collectIndex fetches every child of a sitemap index. A child that fails
-// is logged and skipped rather than aborting the whole index, so one flaky
-// or 500-ing child does not cost the siblings that parsed fine. An error is
-// returned only when every child failed.
 func (s *Sitemap) collectIndex(
 	ctx context.Context,
-	client *httpx.Client,
-	src Config,
+	state *crawlState,
 	rawURL string,
-	body []byte,
-	visited map[string]struct{},
+	children []indexEntry,
+	truncated bool,
+	rootValidators HTTPCache,
 	depth int,
-) ([]urlEntry, error) {
-	children, err := parseSitemapIndex(body)
-	if err != nil {
-		return nil, fmt.Errorf("source %s: decode sitemap index %s: %w", src.ID, rawURL, err)
-	}
-
-	if len(children) > maxIndexChildren {
+) (collectOutcome, error) {
+	if truncated {
 		s.log.WarnContext(ctx, "sitemap index exceeds the child fan-out limit and was truncated",
-			"source", src.ID, "url", rawURL, "children", len(children), "max_children", maxIndexChildren)
-		children = children[:maxIndexChildren]
+			"source", state.src.ID, "url", rawURL, "max_children", maxIndexChildren)
 	}
 
 	indexHost := hostname(rawURL)
+	nextChildMods := make(map[string]int64, len(children))
+
+	type fetchTarget struct {
+		entry indexEntry
+	}
+
+	var toFetch []fetchTarget
+	skips := 0
+	mismatched := 0
+
+	for _, child := range children {
+		childHost := hostname(child.Loc)
+		if indexHost != "" && (childHost == "" || !sameRegistrableHost(indexHost, childHost)) {
+			s.log.WarnContext(ctx, "skipping sitemap index child on a different host than the index",
+				"source", state.src.ID, "index_host", indexHost, "child_host", childHost, "child", child.Loc)
+			mismatched++
+			continue
+		}
+
+		if state.prev != nil && !child.LastMod.IsZero() && state.prev.ChildLastMods != nil {
+			if prevMod, ok := state.prev.ChildLastMods[child.Loc]; ok && child.LastMod.UnixNano() <= prevMod {
+				nextChildMods[child.Loc] = prevMod
+				skips++
+				continue
+			}
+		}
+
+		toFetch = append(toFetch, fetchTarget{entry: child})
+	}
+
+	type childResult struct {
+		entries []urlEntry
+		err     error
+	}
+
+	results := make([]childResult, len(toFetch))
+	var g errgroup.Group
+	g.SetLimit(s.indexConcurrency)
+
+	for i, target := range toFetch {
+		if ctx.Err() != nil {
+			results[i] = childResult{err: ctx.Err()}
+			continue
+		}
+
+		g.Go(func() error {
+			res, err := s.collect(ctx, state, target.entry.Loc, depth+1, false)
+			results[i] = childResult{entries: res.entries, err: err}
+			return nil
+		})
+	}
+	// Goroutines store errors per slot rather than cancelling sibling children.
+	_ = g.Wait()
 
 	var all []urlEntry
-	failed := 0
-	for _, child := range children {
-		// A child on a different host than the index document that named
-		// it is not something a legitimate sitemap needs: it is either a
-		// publisher mistake or a publisher-controlled document trying to
-		// point this crawl at somewhere unrelated. Publishers do
-		// sometimes shard onto a CDN subdomain of their own, which is why
-		// this compares a loose, registrable-looking suffix rather than
-		// requiring an exact host match.
-		childHost := hostname(child.Loc)
-		if indexHost != "" && childHost != "" && !sameRegistrableHost(indexHost, childHost) {
-			s.log.WarnContext(ctx, "skipping sitemap index child on a different host than the index",
-				"source", src.ID, "index_host", indexHost, "child_host", childHost, "child", child.Loc)
-			failed++
-			continue
-		}
+	failedFetch := 0
 
-		nested, err := s.collect(ctx, client, src, child.Loc, visited, depth+1)
-		if err != nil {
+	for i, res := range results {
+		if res.err != nil {
 			s.log.WarnContext(ctx, "skipping sitemap index child that failed to fetch",
-				"source", src.ID, "index", rawURL, "child", child.Loc, "error", err)
-			failed++
+				"source", state.src.ID, "index", rawURL, "child", toFetch[i].entry.Loc, "error", res.err)
+			failedFetch++
 			continue
 		}
-		all = append(all, nested...)
+
+		if !toFetch[i].entry.LastMod.IsZero() {
+			nextChildMods[toFetch[i].entry.Loc] = toFetch[i].entry.LastMod.UnixNano()
+		}
+		all = append(all, res.entries...)
 	}
 
-	if len(children) > 0 && failed == len(children) {
-		return nil, fmt.Errorf("source %s: all %d children of sitemap index %s failed", src.ID, failed, rawURL)
+	if len(toFetch) > 0 && failedFetch == len(toFetch) {
+		return collectOutcome{}, fmt.Errorf("source %s: all %d attempted children of sitemap index %s failed",
+			state.src.ID, failedFetch, rawURL)
 	}
-	return all, nil
+	if len(children) > 0 && mismatched == len(children) {
+		return collectOutcome{}, fmt.Errorf("source %s: all %d children of sitemap index %s failed host validation",
+			state.src.ID, mismatched, rawURL)
+	}
+
+	// Only stage root ETag/LastModified when every attempted child succeeded so a
+	// failed child is retried on the next crawl instead of hidden by a 304.
+	var stagedCache HTTPCache
+	if failedFetch == 0 && mismatched == 0 {
+		stagedCache = rootValidators
+		stagedCache.ChildLastMods = nextChildMods
+	} else if state.prev != nil {
+		stagedCache = cloneHTTPCache(state.prev)
+		stagedCache.ChildLastMods = nextChildMods
+	}
+
+	return collectOutcome{
+		entries:      all,
+		cache:        stagedCache,
+		lastModSkips: skips,
+	}, nil
 }
 
-// get performs one sitemap request and rejects a non-200 response.
-func (s *Sitemap) get(ctx context.Context, client *httpx.Client, src Config, rawURL string) ([]byte, error) {
-	resp, err := client.Get(ctx, rawURL, src.Headers.Map())
+func (s *Sitemap) fetchAndDecode(
+	ctx context.Context,
+	state *crawlState,
+	rawURL string,
+	opts httpx.RequestOptions,
+) (parsedDocument, HTTPCache, bool, error) {
+	if s.limiter != nil {
+		if err := s.limiter.WaitHost(ctx, hostname(rawURL), state.src.PerHostRPS); err != nil {
+			return parsedDocument{}, HTTPCache{}, false, fmt.Errorf("source %s: rate wait %s: %w", state.src.ID, rawURL, err)
+		}
+	}
+
+	var (
+		doc         parsedDocument
+		validators  HTTPCache
+		notModified bool
+	)
+
+	err := state.client.Stream(ctx, rawURL, opts, func(sr *httpx.StreamResponse) error {
+		if sr.Status == http.StatusNotModified {
+			notModified = true
+			return nil
+		}
+
+		if sr.Status == http.StatusTooManyRequests && s.limiter != nil && sr.RetryAfter > 0 {
+			s.limiter.Cooldown(hostname(rawURL), sr.RetryAfter)
+		}
+
+		if sr.Status != http.StatusOK {
+			snip, readErr := io.ReadAll(io.LimitReader(sr.Body, maxSnippetBytes))
+			if readErr != nil {
+				snip = nil
+			}
+			return fmt.Errorf("source %s: %s returned status %d: %s", state.src.ID, rawURL, sr.Status, snippet(snip))
+		}
+
+		validators = HTTPCache{
+			ETag:         sr.ETag,
+			LastModified: sr.LastModified,
+		}
+
+		reader := sr.Body
+		var gzCloser io.Closer
+		var limitProbe *boundedReader
+
+		if !sr.Uncompressed && isGzipResponse(rawURL, sr.ContentType) {
+			gz, gzErr := gzip.NewReader(sr.Body)
+			if gzErr != nil {
+				return fmt.Errorf("source %s: open gzip %s: %w", state.src.ID, rawURL, gzErr)
+			}
+			gzCloser = gz
+			limitProbe = &boundedReader{r: gz, max: s.maxDecompressedBytes}
+			reader = limitProbe
+		}
+
+		decoded, decErr := decodeDocument(reader)
+		if gzCloser != nil {
+			_ = gzCloser.Close() // compressed stream consumed or bounded
+		}
+		if limitProbe != nil && limitProbe.exceeded {
+			return fmt.Errorf("source %s: %s exceeded decompressed size cap of %d bytes",
+				state.src.ID, rawURL, s.maxDecompressedBytes)
+		}
+		if decErr != nil {
+			return fmt.Errorf("source %s: decode %s: %w", state.src.ID, rawURL, decErr)
+		}
+
+		if sr.Truncated() {
+			s.log.WarnContext(ctx, "sitemap body hit the size cap and was truncated",
+				"source", state.src.ID, "url", rawURL)
+		}
+
+		doc = decoded
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("source %s: fetch %s: %w", src.ID, rawURL, err)
+		return parsedDocument{}, HTTPCache{}, false, fmt.Errorf("source %s: fetch %s: %w", state.src.ID, rawURL, err)
 	}
-	if resp.Status != http.StatusOK {
-		return nil, fmt.Errorf("source %s: %s returned status %d: %s",
-			src.ID, rawURL, resp.Status, snippet(resp.Body))
-	}
-	if resp.Truncated {
-		s.log.WarnContext(ctx, "sitemap body hit the size cap and was truncated",
-			"source", src.ID, "url", rawURL)
-	}
-	return resp.Body, nil
+
+	return doc, validators, notModified, nil
 }
 
-// build turns sitemap entries into articles, dropping locations that are
-// not usable URLs and collapsing duplicates by canonical form.
+type boundedReader struct {
+	r        io.Reader
+	max      int64
+	read     int64
+	exceeded bool
+}
+
+func (b *boundedReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	if b.read >= b.max {
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			b.exceeded = true
+			return 0, errors.New("decompressed size cap exceeded")
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+
+	rem := b.max - b.read
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+
+	n, err := b.r.Read(p)
+	b.read += int64(n)
+	return n, err
+}
+
+func isGzipResponse(rawURL, contentType string) bool {
+	ct := strings.ToLower(contentType)
+	if strings.Contains(ct, "application/gzip") || strings.Contains(ct, "application/x-gzip") {
+		return true
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(u.Path), ".gz")
+}
+
 func (s *Sitemap) build(src Config, entries []urlEntry) []news.Article {
 	out := make([]news.Article, 0, len(entries))
 	seen := make(map[string]struct{}, len(entries))
@@ -223,7 +488,6 @@ func (s *Sitemap) build(src Config, entries []urlEntry) []news.Article {
 		seen[canonical] = struct{}{}
 
 		article := news.Article{
-			SourceID: src.ID,
 			ID:       news.ID(canonical),
 			Title:    strings.TrimSpace(e.News.Title),
 			URL:      canonical,
@@ -242,28 +506,38 @@ func (s *Sitemap) build(src Config, entries []urlEntry) []news.Article {
 				"source", src.ID, "url", canonical,
 				"publication_date", e.News.PublicationDate, "lastmod", e.LastMod)
 		}
+
 		out = append(out, article)
+	}
+
+	return out
+}
+
+func cloneHTTPCache(in *HTTPCache) HTTPCache {
+	if in == nil {
+		return HTTPCache{}
+	}
+	out := HTTPCache{
+		ETag:         in.ETag,
+		LastModified: in.LastModified,
+	}
+	if len(in.ChildLastMods) > 0 {
+		out.ChildLastMods = maps.Clone(in.ChildLastMods)
 	}
 	return out
 }
 
-// snippet trims a response body for an error message.
 func snippet(body []byte) string {
-	const max = 256
 	s := strings.TrimSpace(string(body))
 	if s == "" {
 		return "<empty>"
 	}
-	if len(s) > max {
-		return s[:max] + "..."
+	if len(s) > maxSnippetBytes {
+		return s[:maxSnippetBytes] + "..."
 	}
 	return s
 }
 
-// hostname returns rawURL's host, or "" if it does not parse into one.
-// Used only for the sitemap index host comparison, where an unparseable
-// location is already handled elsewhere (it will fail again, with a
-// proper error, when actually fetched).
 func hostname(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -272,41 +546,21 @@ func hostname(rawURL string) string {
 	return u.Hostname()
 }
 
-// shortSecondLevelLabels are second-level labels conventionally used
-// ahead of a country-code TLD (thehindu.co.in, bbc.co.uk, news.com.au),
-// where the registrable-looking suffix is really the last three labels,
-// not two.
-var shortSecondLevelLabels = map[string]bool{
-	"co": true, "com": true, "org": true, "net": true, "gov": true, "ac": true, "edu": true,
-}
-
-// registrableSuffix returns a loose approximation of a host's
-// registrable domain: normally its last two labels, or its last three
-// when the second-to-last label looks like a short second-level label
-// ahead of a two- or three-letter country code. It is a heuristic, not a
-// public-suffix-list lookup — it will treat some unrelated hosts under an
-// uncommon multi-part TLD as matching, and vice versa for some legitimate
-// three-plus-label CDN names — but needs no new dependency and is enough
-// to catch a sitemap index child on a genuinely unrelated domain while
-// still allowing a publisher's own CDN subdomain of its main domain.
-func registrableSuffix(host string) string {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	labels := strings.Split(host, ".")
-	if len(labels) < 2 {
-		return host
-	}
-	n := 2
-	if len(labels) >= 3 {
-		secondLast := labels[len(labels)-2]
-		lastLabel := labels[len(labels)-1]
-		if shortSecondLevelLabels[secondLast] && len(lastLabel) <= 3 {
-			n = 3
-		}
-	}
-	return strings.Join(labels[len(labels)-n:], ".")
-}
-
-// sameRegistrableHost loosely compares two hosts by registrableSuffix.
 func sameRegistrableHost(a, b string) bool {
-	return registrableSuffix(a) == registrableSuffix(b)
+	a = strings.ToLower(strings.TrimSuffix(a, "."))
+	b = strings.ToLower(strings.TrimSuffix(b, "."))
+	if a == "" || b == "" {
+		return false
+	}
+
+	if ipA, ipB := net.ParseIP(a), net.ParseIP(b); ipA != nil || ipB != nil {
+		return ipA != nil && ipB != nil && ipA.Equal(ipB)
+	}
+
+	suffixA, errA := publicsuffix.EffectiveTLDPlusOne(a)
+	suffixB, errB := publicsuffix.EffectiveTLDPlusOne(b)
+	if errA != nil || errB != nil {
+		return a == b
+	}
+	return suffixA == suffixB
 }

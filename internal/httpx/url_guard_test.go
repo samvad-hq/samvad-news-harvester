@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/httpx"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/httpx"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,4 +83,27 @@ func TestGetWithProxyAndPrivateNetworksAllowedSkipsTheURLLevelGuard(t *testing.T
 	resp, err := c.Get(context.Background(), "http://169.254.169.254/", nil)
 	require.NoError(t, err, "opting out must skip the URL-level guard, not just the dial-level one")
 	require.Equal(t, http.StatusOK, resp.Status)
+}
+
+func TestGetWithProxyRefusesARedirectToAPrivateAddress(t *testing.T) {
+	t.Parallel()
+
+	// Simulated proxy intercepts a public IP literal and returns a 302 pointing
+	// to cloud metadata; CheckRedirect must run urlGuard on the redirect target.
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host == "93.184.216.34" {
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+			return
+		}
+		t.Errorf("proxied redirect reached private target %s", r.URL.String())
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxy.Close()
+
+	c, err := httpx.New(5*time.Second, httpx.WithProxy(proxy.URL))
+	require.NoError(t, err)
+
+	_, err = c.Get(t.Context(), "http://93.184.216.34/start", nil)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "private network")
 }

@@ -1,25 +1,23 @@
-// Package httpx wraps net/http with the three things every fetch in this
-// service needs: a hard cap on how much of a response body is read, the
-// cache validators that make conditional requests possible, and an
-// optional per-client proxy that leaves the rest of the process alone.
+// Package httpx wraps net/http with response body caps, streaming body access,
+// conditional request headers, SSRF guards, per-host rate limiting, and
+// per-client proxy isolation.
 package httpx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
-// stripUserinfo returns u without any embedded credentials, for safe use
-// in an error message. A proxy URL is a normal place to carry basic-auth
-// credentials, and the caller already has a parsed *url.URL in hand at
-// every point this is used, so there is never a need to fall back to
-// echoing the raw string that might contain them.
 func stripUserinfo(u *url.URL) string {
 	stripped := *u
 	stripped.User = nil
@@ -27,59 +25,82 @@ func stripUserinfo(u *url.URL) string {
 }
 
 // DefaultMaxBodyBytes bounds a response body. The largest configured
-// sitemap (jagran) is about 2.5 MB, so 8 MiB leaves substantial headroom
-// while still refusing to buffer an unbounded response.
+// sitemap is about 2.5 MB, so 8 MiB leaves headroom while refusing unbounded reads.
 const DefaultMaxBodyBytes int64 = 8 << 20
 
-// drainLimit bounds how much of an over-cap response is drained to reuse
-// the connection. Draining the entire body defeats the purpose of a body
-// cap, so we give up reuse instead. 4 KiB is conventional.
-const drainLimit int64 = 4 << 10
+const (
+	maxRedirects  = 10
+	maxRetryAfter = 30 * time.Second
+)
 
-// Response is the part of an HTTP response this service uses. Body is
-// already read and capped, so the caller never handles an open stream.
+// Response is a fully buffered HTTP response produced by Client.Get.
 type Response struct {
-	// Status is the HTTP status code. A non-2xx status is reported here,
-	// not as an error — only transport failures produce an error.
+	// Status is the HTTP status code. Non-2xx statuses are returned here.
 	Status int
 	// Body holds at most MaxBodyBytes of the response.
 	Body []byte
-	// Truncated reports that the response was longer than the cap.
+	// Truncated reports whether the response exceeded MaxBodyBytes.
 	Truncated bool
-	// ETag and LastModified carry the cache validators, so a caller can
-	// make the next request conditional.
+	// ETag and LastModified carry HTTP cache validators.
 	ETag         string
 	LastModified string
+	// ContentType carries the response Content-Type header.
+	ContentType string
+	// RetryAfter carries a bounded Retry-After hint when present.
+	RetryAfter time.Duration
 }
 
-// Client performs capped GET requests.
+// RequestOptions configures headers and conditional validators for Stream.
+type RequestOptions struct {
+	Headers         http.Header
+	IfNoneMatch     string
+	IfModifiedSince string
+}
+
+// StreamResponse exposes a bounded, streaming HTTP response inside Client.Stream.
+type StreamResponse struct {
+	Status       int
+	Body         io.Reader
+	ETag         string
+	LastModified string
+	ContentType  string
+	Uncompressed bool
+	RetryAfter   time.Duration
+	truncated    *atomic.Bool
+}
+
+// Truncated reports whether the stream hit the configured max body byte cap.
+func (r *StreamResponse) Truncated() bool {
+	if r == nil || r.truncated == nil {
+		return false
+	}
+	return r.truncated.Load()
+}
+
+// Client performs SSRF-guarded, capped HTTP GET requests.
 type Client struct {
-	hc      *http.Client
-	maxBody int64
-	// guarded is true unless the caller opted out via
-	// WithPrivateNetworksAllowed. It gates the URL-level check Get runs
-	// before every request, in addition to the dial-level hook that is
-	// always wired into the transport's dialer for a non-opted-out
-	// client — see guardURL's doc comment for why both exist.
-	guarded bool
+	hc       *http.Client
+	maxBody  int64
+	guarded  bool
+	proxied  bool
+	urlGuard *urlGuard
 }
 
 // Option configures a Client.
 type Option func(*clientConfig) error
 
 type clientConfig struct {
-	proxy        *url.URL
-	maxBody      int64
-	allowPrivate bool
+	proxy               *url.URL
+	maxBody             int64
+	maxIdleConnsPerHost int
+	allowPrivate        bool
 }
 
-// WithMaxBodyBytes caps how much of a response body is read. A value of
-// zero or less leaves the default in place. Absurdly large values are clamped
-// to prevent overflow in the internal cap computation.
+// WithMaxBodyBytes caps how much of a response body is read. A value of zero
+// or less keeps the default.
 func WithMaxBodyBytes(n int64) Option {
 	return func(c *clientConfig) error {
 		if n > 0 {
-			// Clamp to math.MaxInt64 - 1 to prevent overflow when computing maxBody+1.
 			if n > math.MaxInt64-1 {
 				n = math.MaxInt64 - 1
 			}
@@ -89,34 +110,47 @@ func WithMaxBodyBytes(n int64) Option {
 	}
 }
 
-// WithProxy routes this client's requests through rawURL. The proxy is
-// scoped to the client rather than the process, so it never affects other
-// traffic. A blank rawURL is a no-op.
+// WithMaxIdleConnsPerHost sets the transport's per-host idle connection pool size.
+func WithMaxIdleConnsPerHost(n int) Option {
+	return func(c *clientConfig) error {
+		if n > 0 {
+			c.maxIdleConnsPerHost = n
+		}
+		return nil
+	}
+}
+
+// WithProxy routes this client's requests through rawURL without affecting
+// process-wide environment variables. A blank rawURL is a no-op.
 func WithProxy(rawURL string) Option {
 	return func(c *clientConfig) error {
 		rawURL = strings.TrimSpace(rawURL)
 		if rawURL == "" {
 			return nil
 		}
+
 		u, err := url.Parse(rawURL)
 		if err != nil {
-			return fmt.Errorf("httpx: parse proxy url: %w", err)
+			// Unwrap *url.Error rather than wrapping it directly because
+			// (*url.Error).Error includes the raw URL with any user:pass.
+			var uerr *url.Error
+			if errors.As(err, &uerr) {
+				return fmt.Errorf("httpx: parse proxy url: %w", uerr.Err)
+			}
+			return errors.New("httpx: parse proxy url: invalid url")
 		}
 		if u.Scheme == "" || u.Host == "" {
 			return fmt.Errorf("httpx: proxy url %q must include a scheme and host", stripUserinfo(u))
 		}
+
 		c.proxy = u
 		return nil
 	}
 }
 
-// WithPrivateNetworksAllowed disables the default guard against dialing a
-// loopback, link-local, unique-local, RFC1918-private, or unspecified
-// address. It is off by default because sitemap and article URLs come
-// from third-party XML a publisher controls: leaving the guard on stops a
-// compromised or hostile publisher from using this client to probe the
-// operator's own network via a crafted <loc> or an HTTP redirect. Tests
-// that talk to an httptest server on loopback must opt in explicitly.
+// WithPrivateNetworksAllowed disables the SSRF guard against loopback, private,
+// link-local, CGNAT, multicast, broadcast, and unspecified destinations. Tests
+// targeting local httptest servers must opt in explicitly.
 func WithPrivateNetworksAllowed() Option {
 	return func(c *clientConfig) error {
 		c.allowPrivate = true
@@ -124,83 +158,222 @@ func WithPrivateNetworksAllowed() Option {
 	}
 }
 
-// New builds a client with the given per-request timeout.
+// New builds a Client with the given per-request timeout.
 func New(timeout time.Duration, opts ...Option) (*Client, error) {
-	cfg := clientConfig{maxBody: DefaultMaxBodyBytes}
+	cfg := clientConfig{
+		maxBody:             DefaultMaxBodyBytes,
+		maxIdleConnsPerHost: 32,
+	}
 	for _, opt := range opts {
 		if err := opt(&cfg); err != nil {
 			return nil, err
 		}
 	}
 
-	// http.ProxyURL(nil) returns a func yielding (nil, nil), which net/http
-	// treats the same as a nil Proxy field. Either way, HTTP_PROXY and
-	// HTTPS_PROXY environment variables are bypassed for this client.
 	dialer := guardedDialer(cfg)
 	transport := &http.Transport{
 		Proxy:               http.ProxyURL(cfg.proxy),
-		DialContext:         dialer.DialContext,
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 10,
+		DialContext:         dialer.dialContext,
+		MaxIdleConns:        128,
+		MaxIdleConnsPerHost: cfg.maxIdleConnsPerHost,
 		IdleConnTimeout:     90 * time.Second,
 		ForceAttemptHTTP2:   true,
 	}
 
-	return &Client{
-		hc:      &http.Client{Timeout: timeout, Transport: transport},
-		maxBody: cfg.maxBody,
-		guarded: !cfg.allowPrivate,
-	}, nil
+	client := &Client{
+		maxBody:  cfg.maxBody,
+		guarded:  !cfg.allowPrivate,
+		proxied:  cfg.proxy != nil,
+		urlGuard: newURLGuard(),
+	}
+
+	hc := &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxRedirects {
+				return errors.New("stopped after 10 redirects")
+			}
+			return client.checkTarget(req.Context(), req.URL)
+		},
+	}
+	client.hc = hc
+
+	return client, nil
 }
 
-// Get performs a GET and reads at most the configured body cap. A non-2xx
-// status is returned in the Response; only a transport or context failure
-// produces an error.
-func (c *Client) Get(ctx context.Context, rawURL string, headers map[string]string) (*Response, error) {
-	if c.guarded {
-		if err := guardURL(ctx, rawURL); err != nil {
-			return nil, err
+func (c *Client) checkTarget(ctx context.Context, u *url.URL) error {
+	if !c.guarded {
+		return nil
+	}
+	if c.proxied {
+		if c.urlGuard == nil {
+			return nil
 		}
+		return c.urlGuard.check(ctx, u)
+	}
+	return guardLiteralIP(u)
+}
+
+// Stream performs a GET request, enforces the body cap, passes the bounded
+// response stream to fn, and closes the underlying response body when fn returns.
+func (c *Client) Stream(ctx context.Context, rawURL string, opts RequestOptions, fn func(*StreamResponse) error) error {
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("httpx: parse url %q: %w", rawURL, err)
+	}
+
+	if err := c.checkTarget(ctx, parsedURL); err != nil {
+		return err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("httpx: build request: %w", err)
+		return fmt.Errorf("httpx: build request: %w", err)
 	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
+
+	for k, vals := range opts.Headers {
+		if len(vals) > 0 {
+			req.Header[k] = slices.Clone(vals)
+		}
+	}
+	if opts.IfNoneMatch != "" {
+		req.Header.Set("If-None-Match", opts.IfNoneMatch)
+	}
+	if opts.IfModifiedSince != "" {
+		req.Header.Set("If-Modified-Since", opts.IfModifiedSince)
 	}
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("httpx: get %s: %w", rawURL, err)
+		return fmt.Errorf("httpx: get %s: %w", rawURL, err)
 	}
 	defer func() {
-		// Drain a little so the connection can be reused, but never the
-		// whole body: an over-cap response is exactly the case where
-		// reading to the end is the thing we are trying to avoid. Give up
-		// reuse instead, which costs one handshake.
-		_, _ = io.CopyN(io.Discard, resp.Body, drainLimit)
-		_ = resp.Body.Close()
+		_ = resp.Body.Close() // caller has finished consuming or aborted the stream
 	}()
 
-	// Read one byte past the cap so a body that exactly fills it is not
-	// misreported as truncated.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBody+1))
-	if err != nil {
-		return nil, fmt.Errorf("httpx: read body from %s: %w", rawURL, err)
+	truncated := &atomic.Bool{}
+	body := &cappedBody{
+		rc:        resp.Body,
+		maxBytes:  c.maxBody,
+		truncated: truncated,
 	}
 
-	out := &Response{
+	sr := &StreamResponse{
 		Status:       resp.StatusCode,
+		Body:         body,
 		ETag:         resp.Header.Get("ETag"),
 		LastModified: resp.Header.Get("Last-Modified"),
+		ContentType:  resp.Header.Get("Content-Type"),
+		Uncompressed: resp.Uncompressed,
+		RetryAfter:   parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+		truncated:    truncated,
 	}
-	if int64(len(body)) > c.maxBody {
-		out.Body = body[:c.maxBody]
-		out.Truncated = true
-	} else {
-		out.Body = body
+
+	return fn(sr)
+}
+
+// Get performs a buffered GET up to MaxBodyBytes.
+func (c *Client) Get(ctx context.Context, rawURL string, headers map[string]string) (*Response, error) {
+	var hdr http.Header
+	if len(headers) > 0 {
+		hdr = make(http.Header, len(headers))
+		for k, v := range headers {
+			hdr.Set(k, v)
+		}
 	}
+
+	var out *Response
+	err := c.Stream(ctx, rawURL, RequestOptions{Headers: hdr}, func(sr *StreamResponse) error {
+		body, err := io.ReadAll(sr.Body)
+		if err != nil {
+			return fmt.Errorf("httpx: read body from %s: %w", rawURL, err)
+		}
+
+		out = &Response{
+			Status:       sr.Status,
+			Body:         body,
+			Truncated:    sr.Truncated(),
+			ETag:         sr.ETag,
+			LastModified: sr.LastModified,
+			ContentType:  sr.ContentType,
+			RetryAfter:   sr.RetryAfter,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	return out, nil
+}
+
+type cappedBody struct {
+	rc        io.Reader
+	maxBytes  int64
+	read      int64
+	truncated *atomic.Bool
+	probeDone bool
+}
+
+func (b *cappedBody) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	if b.read >= b.maxBytes {
+		if b.probeDone {
+			return 0, io.EOF
+		}
+		b.probeDone = true
+
+		var probe [1]byte
+		n, err := b.rc.Read(probe[:])
+		if n > 0 {
+			b.truncated.Store(true)
+			return 0, io.EOF
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+
+	remaining := b.maxBytes - b.read
+	if int64(len(p)) > remaining {
+		p = p[:remaining]
+	}
+
+	n, err := b.rc.Read(p)
+	b.read += int64(n)
+
+	if errors.Is(err, io.EOF) {
+		b.probeDone = true
+	}
+
+	return n, err
+}
+
+func parseRetryAfter(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return min(time.Duration(secs)*time.Second, maxRetryAfter)
+	}
+
+	if t, err := http.ParseTime(raw); err == nil {
+		d := t.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		return min(d, maxRetryAfter)
+	}
+
+	return 0
 }

@@ -11,16 +11,31 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/config"
-	"github.com/samvad-hq/samvad-news-harvester/internal/dedupe"
-	"github.com/samvad-hq/samvad-news-harvester/internal/enrich"
-	"github.com/samvad-hq/samvad-news-harvester/internal/harvest"
-	"github.com/samvad-hq/samvad-news-harvester/internal/httpx"
-	"github.com/samvad-hq/samvad-news-harvester/internal/sink"
-	"github.com/samvad-hq/samvad-news-harvester/internal/source"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/config"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/enrich"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/harvest"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/httpx"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/sink"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/source"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/state"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/telemetry"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
 )
+
+const (
+	// maxArticleBodyBytes caps each article page download while streaming only <head>.
+	maxArticleBodyBytes    int64 = 512 << 10
+	hostLimiterSweepPeriod       = 15 * time.Minute
+	hostLimiterIdleTTL           = time.Hour
+)
+
+type managedState interface {
+	harvest.StateStore
+	telemetry.ReadyChecker
+}
 
 func main() {
 	validateOnly := flag.Bool("validate", false, "check the configuration and exit without crawling")
@@ -39,12 +54,6 @@ func main() {
 	}
 }
 
-// run wires the service together and starts it.
-//
-// A cancelled context is a clean shutdown and returns nil, so SIGTERM
-// exits 0. The old code returned ctx.Err() from one path, which made a
-// normal stop look like a crash to an orchestrator and produced a restart
-// loop on a misconfigured deployment.
 func run(validateOnly, once bool) error {
 	cfg, err := config.Load()
 	if err != nil {
@@ -54,12 +63,31 @@ func run(validateOnly, once bool) error {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	slog.SetDefault(log)
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	return execute(ctx, cfg, validateOnly, once, log)
+}
+
+func execute(
+	ctx context.Context,
+	cfg *config.Config,
+	validateOnly bool,
+	once bool,
+	log *slog.Logger,
+	httpOpts ...httpx.Option,
+) error {
 	sources, err := source.LoadFile(cfg.SourcesFile)
 	if err != nil {
 		return err
 	}
+
 	sinkCfgs, err := sink.LoadFile(cfg.SinksFile)
 	if err != nil {
+		return err
+	}
+
+	if err := validateActiveSelections(sources, sinkCfgs); err != nil {
 		return err
 	}
 
@@ -67,9 +95,6 @@ func run(validateOnly, once bool) error {
 		fmt.Printf("configuration is valid: %d sources, %d sinks\n", len(sources), len(sinkCfgs))
 		return nil
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	sinks, closeSinks, err := sink.Build(ctx, sinkCfgs, log)
 	if err != nil {
@@ -81,83 +106,173 @@ func run(validateOnly, once bool) error {
 		}
 	}()
 
-	deduper, closeDeduper, err := openDeduper(ctx, cfg)
+	store, closeState, err := openState(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if err := closeDeduper(); err != nil {
-			log.Error("closing the dedupe store failed", "error", err)
+		if err := closeState(); err != nil {
+			log.Error("closing state store failed", "error", err)
 		}
 	}()
 
-	fetchClients := httpx.NewProxyCache(cfg.FetchTimeout, httpx.DefaultMaxBodyBytes)
-	scrapeClients := httpx.NewProxyCache(cfg.ScrapeTimeout, maxArticleBodyBytes)
 	limiter := httpx.NewHostLimiter(rate.Limit(cfg.PerHostRPS), 1)
+	fetchClients := httpx.NewProxyCache(cfg.FetchTimeout, httpx.DefaultMaxBodyBytes, httpOpts...)
+	scrapeClients := httpx.NewProxyCache(cfg.ScrapeTimeout, maxArticleBodyBytes, httpOpts...)
+	metrics := telemetry.NewMetrics()
 
 	harvester, err := harvest.New(harvest.Deps{
 		Sources: sources,
 		Fetchers: map[string]harvest.Fetcher{
-			source.TypeNewsSitemap: source.NewSitemap(fetchClients, log),
+			source.TypeNewsSitemap: source.NewSitemap(
+				fetchClients,
+				log,
+				source.WithIndexConcurrency(cfg.IndexConcurrency),
+				source.WithHostLimiter(limiter),
+			),
 		},
 		Enricher:            enrich.NewScraper(scrapeClients, limiter, cfg.ArticleConcurrency, log),
-		Deduper:             deduper,
+		State:               store,
 		Sinks:               sink.NewFanout(sinks, log),
+		Metrics:             metrics,
 		Log:                 log,
 		Interval:            cfg.CrawlInterval,
 		SourceConcurrency:   cfg.SourceConcurrency,
+		ArticleConcurrency:  cfg.ArticleConcurrency,
 		DeliveryConcurrency: cfg.DeliveryConcurrency,
+		OutboxMaxAge:        cfg.OutboxMaxAge,
+		OutboxMaxAttempts:   cfg.OutboxMaxAttempts,
+		ShutdownTimeout:     cfg.ShutdownTimeout,
 	})
 	if err != nil {
 		return err
 	}
 
 	if once {
-		err := harvester.RunOnce(ctx)
-		if err == nil {
-			return nil
-		}
-		log.Error("crawl finished with errors", "error", err)
-		// Three of the 26 configured sources answer 403 by design, so
-		// exiting non-zero whenever any source fails would give a cron
-		// wrapper a permanently red exit code it learns to ignore. Only
-		// a total failure — every source, not just some — is worth
-		// surfacing as a failed run; see the README's exit-code section.
-		if harvest.FailedSources(err) >= len(sources) {
-			return fmt.Errorf("every configured source failed")
-		}
+		return runOnceMode(ctx, harvester, log)
+	}
+
+	return runDaemonMode(ctx, cfg, harvester, store, metrics, limiter, log)
+}
+
+func runOnceMode(ctx context.Context, harvester *harvest.Harvester, log *slog.Logger) error {
+	crawlErr := harvester.RunOnce(ctx)
+
+	if outboxErr := harvester.DrainOutbox(ctx); outboxErr != nil && ctx.Err() == nil {
+		log.Error("outbox drain failed", "error", outboxErr)
+	}
+
+	if crawlErr == nil {
 		return nil
 	}
 
-	if err := harvester.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+	log.Error("crawl finished with errors", "error", crawlErr)
+	if harvest.FailedSources(crawlErr) >= harvester.SourceCount() {
+		return fmt.Errorf("every enabled source failed")
+	}
+	return nil
+}
+
+func runDaemonMode(
+	ctx context.Context,
+	cfg *config.Config,
+	harvester *harvest.Harvester,
+	store managedState,
+	metrics *telemetry.Metrics,
+	limiter *httpx.HostLimiter,
+	log *slog.Logger,
+) error {
+	g, gctx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		return harvester.Run(gctx)
+	})
+
+	if cfg.AdminAddr != "" {
+		srv := telemetry.NewServer(cfg.AdminAddr, store, metrics, log)
+		g.Go(func() error {
+			return srv.Run(gctx, cfg.ShutdownTimeout)
+		})
+	}
+
+	if cleaner, ok := store.(interface {
+		RunCleanup(context.Context, *slog.Logger)
+	}); ok {
+		g.Go(func() error {
+			cleaner.RunCleanup(gctx, log)
+			return nil
+		})
+	}
+
+	g.Go(func() error {
+		sweepLimiterLoop(gctx, limiter)
+		return nil
+	})
+
+	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
 	return nil
 }
 
-// maxArticleBodyBytes caps an article page. Metadata lives in <head>, so
-// 1 MiB is ample and keeps a pathological page from occupying memory.
-const maxArticleBodyBytes int64 = 1 << 20
+func sweepLimiterLoop(ctx context.Context, limiter *httpx.HostLimiter) {
+	ticker := time.NewTicker(hostLimiterSweepPeriod)
+	defer ticker.Stop()
 
-// openDeduper builds the configured dedupe store and its closer.
-//
-// Config.Validate has already rejected any backend name that is not one of
-// these three, and has checked that the fields each one needs are present.
-func openDeduper(ctx context.Context, cfg *config.Config) (harvest.Deduper, func() error, error) {
-	switch cfg.DedupeBackend {
-	case config.DedupeNone:
-		var store dedupe.Noop
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			limiter.SweepIdle(hostLimiterIdleTTL)
+		}
+	}
+}
+
+func validateActiveSelections(sources []source.Config, sinkCfgs []sink.Config) error {
+	var errs []error
+
+	enabledSources := 0
+	for _, src := range sources {
+		if src.Type != source.TypeNewsSitemap {
+			errs = append(errs, fmt.Errorf("source %s has unsupported type %q", src.ID, src.Type))
+		}
+		if src.IsEnabled() {
+			enabledSources++
+		}
+	}
+	if enabledSources == 0 {
+		errs = append(errs, errors.New("no enabled sources configured"))
+	}
+
+	enabledSinks := 0
+	for _, s := range sinkCfgs {
+		if s.IsEnabled() {
+			enabledSinks++
+		}
+	}
+	if enabledSinks == 0 {
+		errs = append(errs, errors.New("no enabled sinks configured"))
+	}
+
+	return errors.Join(errs...)
+}
+
+func openState(ctx context.Context, cfg *config.Config) (managedState, func() error, error) {
+	switch cfg.StateBackend {
+	case config.StateNone:
+		var store state.None
 		return store, store.Close, nil
 
-	case config.DedupeRedis:
-		store, err := dedupe.OpenRedis(ctx, cfg.DedupeRedisURL, cfg.DedupeTTL)
+	case config.StateRedis:
+		store, err := state.OpenRedis(ctx, cfg.StateRedisURL, cfg.StateTTL)
 		if err != nil {
 			return nil, nil, err
 		}
 		return store, store.Close, nil
 
 	default:
-		store, err := dedupe.OpenBolt(cfg.DedupePath, cfg.DedupeTTL, cfg.DedupeCleanupInterval)
+		store, err := state.OpenBolt(cfg.StatePath, cfg.StateTTL, cfg.StateCleanupInterval)
 		if err != nil {
 			return nil, nil, err
 		}

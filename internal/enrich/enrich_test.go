@@ -6,14 +6,15 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/enrich"
-	"github.com/samvad-hq/samvad-news-harvester/internal/httpx"
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
-	"github.com/samvad-hq/samvad-news-harvester/internal/source"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/enrich"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/httpx"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/source"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
 )
@@ -194,4 +195,64 @@ func TestEnrichHandlesAnEmptyBatch(t *testing.T) {
 
 	got := newScraper(t).Enrich(context.Background(), testSource(), nil)
 	require.Empty(t, got)
+}
+
+func TestEnrichStopsStreamingAtHeadClose(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, `<html><head><meta property="og:description" content="Early exit"></head><body>`)
+		_, _ = io.WriteString(w, strings.Repeat("<p>body text</p>", 500))
+		w.(http.Flusher).Flush()
+		// Keep body open; streaming tokenizer must return right after </head>.
+		<-release
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	done := make(chan news.Article, 1)
+	go func() {
+		done <- newScraper(t).EnrichOne(t.Context(), testSource(), news.Article{
+			ID:    "a",
+			URL:   srv.URL + "/story",
+			Title: "Title",
+		})
+	}()
+
+	select {
+	case got := <-done:
+		require.Equal(t, "Early exit", got.Description)
+	case <-time.After(2 * time.Second):
+		t.Fatal("EnrichOne waited for body EOF instead of stopping at </head>")
+	}
+}
+
+func TestEnrichSkipsNonHTMLAndDisabledEnrich(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = io.WriteString(w, "%PDF-1.7 ...")
+	}))
+	defer srv.Close()
+
+	scraper := newScraper(t)
+	in := news.Article{ID: "a", URL: srv.URL + "/doc.pdf", Title: "PDF"}
+	got := scraper.EnrichOne(t.Context(), testSource(), in)
+	require.Equal(t, "PDF", got.Title)
+	require.Empty(t, got.Description)
+	require.Equal(t, int32(1), hits.Load())
+
+	disabled := false
+	src := testSource()
+	src.Enrich = &disabled
+	gotSlice := scraper.Enrich(t.Context(), src, []news.Article{in})
+	require.Len(t, gotSlice, 1)
+	require.Equal(t, int32(1), hits.Load(), "enrich: false must skip all article HTTP calls")
 }

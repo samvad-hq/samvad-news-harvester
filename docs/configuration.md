@@ -17,68 +17,72 @@ once, rather than one restart per mistake.
 | `LOG_LEVEL` | `info` | Minimum level written to stdout: `debug`, `info`, `warn` or `error`. |
 | `SOURCES_FILE` | `./configs/sources.yaml` | Path to the sources file. YAML (`.yaml`/`.yml`) or JSON (`.json`), chosen by extension. |
 | `SINKS_FILE` | `./configs/sinks.yaml` | Path to the sinks file. Same format rule as above. |
-| `CRAWL_INTERVAL` | `15m` | How often the full source list is crawled, as a Go duration (`90s`, `15m`, `2h`). Ignored by `-once`. |
-| `SOURCE_CONCURRENCY` | `8` | How many sources are crawled at once. |
-| `ARTICLE_CONCURRENCY` | `10` | How many article metadata fetches run at once, per source. |
-| `DELIVERY_CONCURRENCY` | `8` | How many of one source's articles are delivered to the sinks at once. Set it to `1` for a sink that cannot take parallel writes or is aggressively rate-limited. |
-| `PER_HOST_RPS` | `2` | Requests per second allowed to any one hostname, shared across every source and article fetch to that host. |
-| `DEDUPE_BACKEND` | `bolt` | `bolt` (a local file), `redis` (an external instance), or `none` to disable deduplication so every crawl republishes everything. See [Choosing a dedupe backend](#choosing-a-dedupe-backend). |
-| `DEDUPE_PATH` | `./data/dedupe.db` | The bbolt file. Required (and validated) only when `DEDUPE_BACKEND=bolt`. |
-| `DEDUPE_REDIS_URL` | — | `redis://host:port/db` or `rediss://` for TLS; may carry a username and password. Required (and validated) only when `DEDUPE_BACKEND=redis`. |
-| `DEDUPE_TTL` | `120h` | How long a delivered article ID is remembered before it is eligible to be forgotten and, if seen again, redelivered. Required by both the `bolt` and `redis` backends. |
-| `DEDUPE_CLEANUP_INTERVAL` | `12h` | How often expired IDs are swept from the store. Applies to `bolt` only — Redis expires keys itself, so the `redis` backend has no sweeper and ignores this. |
+| `CRAWL_INTERVAL` | `15m` | Default crawl interval per source (unless overridden on the source), as a Go duration (`90s`, `15m`, `2h`). Ignored by `-once`. |
+| `SOURCE_CONCURRENCY` | `8` | Maximum sources crawled concurrently across independent source timers. |
+| `INDEX_CONCURRENCY` | `4` | Concurrent child sitemap fetches per `<sitemapindex>`. |
+| `ARTICLE_CONCURRENCY` | `10` | Streaming article `<head>` enrichment workers per source. |
+| `DELIVERY_CONCURRENCY` | `8` | Coalesced batch cap and concurrent non-batch sink deliveries per source. Set to `1` for strictly sequential sink writes. |
+| `PER_HOST_RPS` | `2` | Default requests per second allowed to any one hostname (overridable per source with `per_host_rps`). |
+| `STATE_BACKEND` | `bolt` | `bolt` (a local file), `redis` (an external instance), or `none` to disable persistence. See [Choosing a state backend](#choosing-a-state-backend). |
+| `STATE_PATH` | `./data/state.db` | The bbolt file. Required (and validated) only when `STATE_BACKEND=bolt`. |
+| `STATE_REDIS_URL` | — | `redis://host:port/db` or `rediss://` for TLS; may carry a username and password. Required (and validated) only when `STATE_BACKEND=redis`. |
+| `STATE_TTL` | `120h` | How long a delivered article ID is remembered before expiry. Required by both `bolt` and `redis`. |
+| `STATE_CLEANUP_INTERVAL` | `12h` | How often expired Bolt `seen` and `outbox` entries are swept in the background (`RunCleanup`). Ignored by `redis`. |
+| `OUTBOX_MAX_AGE` | `24h` | Maximum age before queued failed sink deliveries are pruned. |
+| `OUTBOX_MAX_ATTEMPTS` | `10` | Maximum delivery attempts per queued outbox entry before dropping. |
 | `FETCH_TIMEOUT` | `30s` | Per-request timeout for one sitemap fetch. |
 | `SCRAPE_TIMEOUT` | `15s` | Per-request timeout for one article metadata fetch. |
+| `SHUTDOWN_TIMEOUT` | `10s` | Grace budget (via `context.WithoutCancel`) for committing in-flight state and closing the admin server on SIGTERM. |
+| `ADMIN_ADDR` | `127.0.0.1:8080` | Loopback address for `/healthz`, `/readyz`, and `/metrics` in daemon mode. Set explicitly empty (`ADMIN_ADDR=`) to disable. |
 
 Duration variables must parse with Go's `time.ParseDuration` (e.g. `90s`,
 `15m`, `2h`); integer variables must parse with base-10 `strconv.Atoi`;
 `PER_HOST_RPS` must parse as a float. An unparsable value is reported by
 name and the default is used for that field only, so one typo does not
-mask every other problem. `SOURCES_FILE` and `SINKS_FILE` are the one
-exception: an explicitly-set-but-empty value (`SOURCES_FILE=` in the
-environment) is preserved as empty rather than falling back to the
-default, so that `Validate` can reject it by name instead of silently
-using the default file.
+mask every other problem. `SOURCES_FILE`, `SINKS_FILE`, and `ADMIN_ADDR`
+keep an explicitly-set empty env value (`SOURCES_FILE=`, `ADMIN_ADDR=`)
+distinct from unset so explicit empty `SOURCES_FILE`/`SINKS_FILE` fail
+validation while `ADMIN_ADDR=` deliberately disables the admin server.
 
-## Choosing a dedupe backend
+## Choosing a state backend
 
-The dedupe store answers one question — has this article already been
-delivered? — and all three backends answer it identically. They differ
-only in where the answer lives.
+The unified state store (`internal/state`) persists `seen` article digests,
+failure-only per-sink `outbox` entries, and per-source `http_cache`
+validators (`ETag`, `Last-Modified`, child `<lastmod>` map). All three
+backends satisfy the same `harvest.StateStore` and `telemetry.ReadyChecker`
+contracts.
 
 | | `bolt` | `redis` | `none` |
 |---|---|---|---|
-| Where state lives | a file on local disk | an external Redis instance | nowhere |
+| Where state lives | a file on local disk (`state.db`, `meta` schema v2) | an external Redis instance | nowhere |
 | Survives a redeploy | only with a persistent volume | yes | n/a |
 | Extra infrastructure | none | a Redis instance | none |
-| Expiry | swept on a schedule (`DEDUPE_CLEANUP_INTERVAL`) | Redis expires keys itself | n/a |
-| Cost per source | one read transaction, one write transaction | one `MGET`, one pipelined write | none |
+| Expiry | dedicated background ticker (`STATE_CLEANUP_INTERVAL`) | Redis TTLs + sorted-set schedule | n/a |
+| Cost per source | single `db.View` read, atomic `db.Update` commit | chunked `MGET`, single `TxPipeline` | none |
 
 **`bolt` is the default and the right choice on a host with a persistent
-disk.** It needs nothing else running and keeps the whole service to one
-process.
+disk.** It stores compact `[32]byte` raw SHA-256 keys (`seen`) alongside
+`outbox` and `http_cache` buckets in a single process, and checks a `meta`
+`schema_version=2` marker at startup so legacy `dedupe.db` files fail loudly
+instead of misinterpreting old buckets.
 
 **Use `redis` when the filesystem is ephemeral.** Container platforms that
 give you a fresh filesystem on every deploy — Cloud Run, Railway and
 similar — lose the bbolt file each time, and the next crawl then
-republishes every article as if it had never been seen. Redis is state
-that outlives the container. Keys are written as
-`dedupe:article:<article id>` with `DEDUPE_TTL` as their expiry, so an
-instance shared with other services stays namespaced and needs no
-maintenance.
+republishes every article as if it had never been seen. Redis keys use the
+`samvad:v2:` namespace (`samvad:v2:seen:<id>`, outbox sorted-set schedule +
+hash, and HTTP cache hashes), writing `outbox` before `seen` inside a
+pipelined transaction.
 
 **`redis` does not make the harvester horizontally scalable.** Delivery is
 marked after the fact rather than claimed before it, so two harvester
 processes sharing one Redis can both read an article as unseen before
-either delivers it, and both will deliver it. That is the same
-at-least-once contract the service already has — consumers key on
-`article.id` — but it is not the exactly-once coordination a shared store
-might suggest, and running more than one instance is not a supported
-configuration today.
+either delivers it, and both will deliver it. Running more than one
+harvester instance against one Redis remains unsupported.
 
-**`none` disables deduplication entirely.** Every crawl redelivers every
-article every source lists. It exists for testing a sink, and for the case
-where the consumer deduplicates and would rather not run a store at all.
+**`none` disables persistence entirely.** Every crawl redelivers every
+article every source lists, and conditional HTTP caching / outbox retries
+are inactive. It exists for sink testing or downstream idempotent pipelines.
 
 ## URL canonicalisation
 
@@ -117,6 +121,10 @@ sources:
     name: The Hindu             # required, the publisher's display name
     type: news_sitemap          # required, must be exactly "news_sitemap" — the only type
     url: https://www.thehindu.com/sitemap/googlenews/all/all.xml   # required, absolute http(s) URL
+    enabled: true               # optional, defaults to true
+    interval: 10m               # optional Go duration, defaults to CRAWL_INTERVAL
+    per_host_rps: 1.5           # optional float, defaults to PER_HOST_RPS
+    enrich: true                # optional, defaults to true (set false to skip <head> scrape)
     proxy: ${PROXY_URL}         # optional, absolute http(s) URL; routes only this source's requests
     headers:
       user_agent: "..."         # required, non-empty — several publishers 403 an unidentified crawler
@@ -131,6 +139,10 @@ sources:
 | `name` | yes | Non-empty after trimming. |
 | `type` | yes | Must equal `news_sitemap` (`source.TypeNewsSitemap`) — the only supported source type today. |
 | `url` | yes | Must parse as an absolute URL with an `http` or `https` scheme and a host. |
+| `enabled` | no | Defaults to `true`. Disabled entries are still validated, but skipped by the scheduler; at least one source must remain enabled. |
+| `interval` | no | Must be non-negative (defaults to `CRAWL_INTERVAL` when zero/omitted). |
+| `per_host_rps` | no | Must be non-negative (defaults to `PER_HOST_RPS` when zero/omitted). |
+| `enrich` | no | Defaults to `true`. Set `false` to publish sitemap metadata directly without fetching article pages. |
 | `proxy` | no | When present, same URL validation as `url`. `${VAR}` is expanded first (see below), so an unset `PROXY_URL` fails validation by name rather than silently sending requests direct. |
 | `headers.user_agent` | yes | Non-empty after trimming. |
 | `headers.accept`, `headers.accept_language`, `headers.cache_control` | no | Sent as-is when present; omitted from the request when blank. |
@@ -186,11 +198,12 @@ enables, so a fresh clone produces visible output on the first run.
 | `http.url` | yes | Absolute `http` or `https` URL. Must not expand to an empty string. |
 | `http.method` | no | Defaults to `POST`; upper-cased. |
 | `http.timeout` | no | Go duration; defaults to `10s`; must not be negative. |
+| `http.batch` | no | When `true`, `SendBatch` delivers coalesced events as a single JSON array body (`[...]`) in one HTTP request rather than one POST per event. |
 | `http.headers` | no | Map of header name to value; entries where either side is blank (typically an unset `${VAR}`) are dropped rather than sent empty. |
 
-Delivers the event as a JSON POST body with `Content-Type:
-application/json`. Any response outside 2xx is treated as a delivery
-failure.
+Delivers a JSON object (or JSON array when `http.batch: true`) with
+`Content-Type: application/json`, reusing a pooled transport per sink. Any
+response outside 2xx is treated as a delivery failure.
 
 **A transport failure never logs the full webhook URL.** For Slack,
 Discord and Microsoft Teams incoming webhooks the URL path *is* the
@@ -206,11 +219,15 @@ bytes), since that comes from the far end, not from the URL itself.
 |---|---|
 | `sqs.queue_url` | yes |
 | `sqs.region` | yes |
-| `sqs.access_key_id` | yes |
-| `sqs.secret_access_key` | yes |
+| `sqs.access_key_id` | no — omit both static keys to use AWS IAM / default credentials |
+| `sqs.secret_access_key` | no — required whenever `sqs.access_key_id` is set |
 
-All four must be non-empty after `${VAR}` expansion. Delivers the event
-JSON as the message body with `source_id` as a string message attribute.
+`access_key_id` and `secret_access_key` must either both be omitted/empty
+(falling back to IRSA, ECS task roles, instance profiles, or AWS environment
+credentials via `LoadDefaultConfig`) or both set. Setting only one fails
+validation without echoing either value. Implements `BatchSink` using SQS
+`SendMessageBatch` chunked at most 10 messages or `220 KiB` per call, with
+`source_id` as a string message attribute.
 
 ### `type: aws-sns`
 
@@ -218,10 +235,11 @@ JSON as the message body with `source_id` as a string message attribute.
 |---|---|
 | `sns.topic_arn` | yes |
 | `sns.region` | yes |
-| `sns.access_key_id` | yes |
-| `sns.secret_access_key` | yes |
+| `sns.access_key_id` | no — omit both static keys to use AWS IAM / default credentials |
+| `sns.secret_access_key` | no — required whenever `sns.access_key_id` is set |
 
-Same shape as SQS, publishing to a topic instead of a queue.
+Same credential and `BatchSink` (`PublishBatch`, 10-message / `220 KiB`
+budget splitting) behaviour as SQS, publishing to an SNS topic.
 
 ### `type: gcp-pubsub`
 
@@ -256,35 +274,43 @@ the error. This is the mechanism that keeps credentials out of the
 committed config files while still failing loudly when one is missing,
 rather than sending a request with a blank header or an empty queue URL.
 
-## Migration from v1
+## Migration from v0.2.0 to V2
 
-The dedupe database is **not** migrated, and this is the one step that
-must be done manually. v1 article IDs were the SHA-1 of the raw,
-uncanonicalised URL; v2 IDs are the SHA-256 of the canonical URL (see
-[the README](../README.md#delivery-is-at-least-once) for what
-canonicalisation does). The two ID spaces share nothing, so a v1 dedupe
-file is not merely stale against v2 — it is comparing apples to a hash
-function that no longer runs. The first v2 crawl against an existing v1
-`bbolt` file will therefore republish every article as if it had never
-been seen, and there is no way to avoid that short of deleting the file:
+V2 cleans up three storage and configuration contracts intentionally:
 
-```bash
-rm -f data/dedupe.db   # or wherever BBOLT_PATH pointed
-```
+1. **Rename `DEDUPE_*` env vars to `STATE_*`**: `STATE_BACKEND`,
+   `STATE_PATH` (`./data/state.db`), `STATE_REDIS_URL`, `STATE_TTL`, and
+   `STATE_CLEANUP_INTERVAL`. Note `INDEX_CONCURRENCY`, `OUTBOX_MAX_AGE`,
+   `OUTBOX_MAX_ATTEMPTS`, `SHUTDOWN_TIMEOUT`, and `ADMIN_ADDR`.
+2. **Use a fresh `state.db` path (`STATE_PATH=./data/state.db`).** V2 checks a
+   `meta` schema-version record (`schema_version=2`) when opening Bolt and
+   stores 32-byte raw SHA-256 digests (`seen`) plus `outbox` and `http_cache`.
+   Pointing V2 at a legacy v0.2 `dedupe.db` fails fast at startup rather than
+   silently corrupting or duplicating buckets.
+3. **Update consumers for `schema_version: 2` if they read `article.source_id`.**
+   `source_id` lives at the top level of the event only, and zero `published_at`
+   timestamps are omitted via `omitzero`.
 
-Every other setting has a direct v1-to-v2 rename:
+Strict YAML/JSON decoding (`KnownFields` / `DisallowUnknownFields`, single
+document only) also rejects stale keys or multi-document YAML files at load
+time rather than ignoring them silently.
 
-| v1 | v2 |
+## Migration from v1 (historical)
+
+The v1 SHA-1 database did not migrate either — start with a fresh
+`STATE_PATH` (`data/state.db`) rather than reusing v1 `bbolt` files.
+
+| v1 | V2 |
 |----|----|
 | `PROVIDERS_FILE` | `SOURCES_FILE` |
 | `PUBLISHERS_FILE` | `SINKS_FILE` |
 | `CRAWL_INTERVAL=900` (seconds) | `CRAWL_INTERVAL=15m` (duration string) |
-| `STORAGE_TYPE=bbolt` | `DEDUPE_BACKEND=bolt` |
-| — (no equivalent) | `DEDUPE_BACKEND=redis` with `DEDUPE_REDIS_URL` |
-| `STORAGE_TYPE=none` | `DEDUPE_BACKEND=none` |
-| `BBOLT_PATH` | `DEDUPE_PATH` |
-| `STORAGE_TTL_SECONDS=432000` | `DEDUPE_TTL=120h` |
-| `STORAGE_CLEANUP_INTERVAL_SECONDS=43200` | `DEDUPE_CLEANUP_INTERVAL=12h` |
+| `STORAGE_TYPE=bbolt` | `STATE_BACKEND=bolt` |
+| — (no equivalent) | `STATE_BACKEND=redis` with `STATE_REDIS_URL` |
+| `STORAGE_TYPE=none` | `STATE_BACKEND=none` |
+| `BBOLT_PATH` | `STATE_PATH` |
+| `STORAGE_TTL_SECONDS=432000` | `STATE_TTL=120h` |
+| `STORAGE_CLEANUP_INTERVAL_SECONDS=43200` | `STATE_CLEANUP_INTERVAL=12h` |
 | `providers:` (top-level YAML key) | `sources:` |
 | `source_url:` (per-entry field) | `url:` |
 | `config:` (untyped map of headers) | `headers:` (typed struct) |

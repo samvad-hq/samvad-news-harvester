@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/config"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -92,6 +92,42 @@ func TestDecodeFileRejects(t *testing.T) {
 			Items []item `yaml:"items"`
 		}
 		require.Error(t, config.DecodeFile(writeFile(t, "bad.yaml", "items:\n  - id: [unclosed\n"), &file))
+	})
+
+	t.Run("unknown yaml field", func(t *testing.T) {
+		var file struct {
+			Items []item `yaml:"items"`
+		}
+		require.Error(t, config.DecodeFile(writeFile(t, "typo.yaml", "items:\n  - id: a\n    extra_field: unexpected\n"), &file))
+	})
+
+	t.Run("unknown json field", func(t *testing.T) {
+		var file struct {
+			Items []item `json:"items"`
+		}
+		require.Error(t, config.DecodeFile(writeFile(t, "typo.json", `{"items":[{"id":"a","extra_field":"unexpected"}]}`), &file))
+	})
+
+	t.Run("empty yaml yields zero items without decode error", func(t *testing.T) {
+		var file struct {
+			Items []item `yaml:"items"`
+		}
+		require.NoError(t, config.DecodeFile(writeFile(t, "empty.yaml", "# comment only\n"), &file))
+		require.Empty(t, file.Items)
+	})
+
+	t.Run("trailing json tokens rejected", func(t *testing.T) {
+		var file struct {
+			Items []item `json:"items"`
+		}
+		require.Error(t, config.DecodeFile(writeFile(t, "trailing.json", `{"items":[{"id":"a"}]} trailing`), &file))
+	})
+
+	t.Run("multi document yaml rejected", func(t *testing.T) {
+		var file struct {
+			Items []item `yaml:"items"`
+		}
+		require.Error(t, config.DecodeFile(writeFile(t, "multi.yaml", "items:\n  - id: a\n---\nitems:\n  - id: b\n"), &file))
 	})
 }
 

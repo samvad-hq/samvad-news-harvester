@@ -33,4 +33,7 @@ func TestSameRegistrableHostRejectsAnUnrelatedDomain(t *testing.T) {
 
 	require.False(t, sameRegistrableHost("thehindu.com", "attacker.example"))
 	require.False(t, sameRegistrableHost("thehindu.co.in", "notthehindu.co.in"))
+	require.False(t, sameRegistrableHost("blog.github.io", "evil.github.io"))
+	require.False(t, sameRegistrableHost("192.0.2.1", "10.0.2.1"))
+	require.False(t, sameRegistrableHost("thehindu.com", ""))
 }

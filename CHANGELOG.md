@@ -5,6 +5,111 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [2.0.0] - 2026-12-15
+
+A clean-slate V2 architecture rewrite in Go 1.26+ preserving all v0.2.0
+capabilities while removing XML/DOM buffering, cross-source scheduling
+head-of-line blocking, duplicate JSON serialization, unbatched cloud RPCs,
+and whole-fanout partial-failure replay. **This release has intentional
+breaking cleanups**: `DEDUPE_*` env vars moved to `STATE_*`, Bolt uses a
+`meta` schema-versioned `state.db`, and event payloads carry `schema_version: 2`.
+
+### Added
+
+- **Unified `internal/state` store** (`Bolt`, `Redis`, `None`) unifying
+  `seen` (`[32]byte` SHA-256 keys in Bolt, chunked `MGET` + `TxPipeline`
+  in Redis), failure-only per-sink `outbox`, and `http_cache` (`ETag`,
+  `Last-Modified`, and index child `<lastmod>` map). Bolt cleanup now runs on
+  an explicit background ticker (`RunCleanup`) instead of mutating inside read
+  transactions.
+- **Grouped outbox drainer** (`internal/harvest/outbox.go`) retrying failed
+  `(article_id, sink_id)` deliveries via `Fanout.SendSink` in batches with
+  deterministic exponential backoff + jitter, per-sink cooldowns during
+  outages, and `OUTBOX_MAX_AGE` / `OUTBOX_MAX_ATTEMPTS` pruning.
+- **Loopback admin & Prometheus telemetry** (`internal/telemetry`) serving
+  `/healthz`, `/readyz`, and `/metrics` on `ADMIN_ADDR` (`127.0.0.1:8080`
+  by default) using zero-dependency atomic counters/histograms and opaque
+  503 readiness responses.
+- **Conditional HTTP & concurrent index fetching** (`internal/source`)
+  supporting `If-None-Match` / `If-Modified-Since` (`304 Not Modified`),
+  bounded `.xml.gz` decompression, concurrent child fetches capped by
+  `INDEX_CONCURRENCY`, and `<lastmod>` child skipping. HTTP cache
+  validators advance only after downstream `seen`/`outbox` commits succeed.
+- **Per-source config & independent scheduler** adding `enabled`,
+  `interval`, `per_host_rps`, and `enrich` per source alongside staggered
+  per-source timers (`internal/harvest/scheduler.go`), removing cross-source
+  head-of-line blocking while guaranteeing single-flight execution per source.
+- **Batched delivery** adding single-marshal `news.EncodedEvent`,
+  `sink.BatchSink`, SQS `SendMessageBatch`, SNS `PublishBatch` (chunked at
+  10 entries / 220 KiB), optional `http.batch` JSON array delivery, and
+  non-blocking channel coalescing from streaming `EnrichOne` into batches.
+- **Optional AWS IAM default credentials** allowing `sqs` and `sns` sinks
+  to omit static `access_key_id` and `secret_access_key` together to use
+  IRSA / ECS / instance role credentials while still rejecting partial pairs.
+- **Benchmark suite** (`internal/*/*_bench_test.go`) covering canonical URL
+  derivation, `EncodeEvent`, streaming XML, `.xml.gz`, 500 KB `<head>` HTML
+  parsing, and 100-article streamed crawl throughput.
+
+### Changed
+
+- **Streaming `<head>`-only enricher** (`internal/enrich`) replaced
+  `goquery` full-DOM parsing with a streaming `golang.org/x/net/html`
+  tokenizer stopping immediately on `</head>` or `<body>` (~2,077x faster and
+  ~810x fewer bytes allocated on a 500 KB HTML page in Apple M1 benchmarks).
+- **Single-pass streaming XML decoder** (`internal/source/xml.go`) reads
+  `httpx.Client.Stream` directly without pre-buffering an entire 8 MiB
+  document or parsing root kind twice.
+- **Single-resolution SSRF dialer & RWMutex host limiter** (`internal/httpx`)
+  eliminates duplicate direct DNS lookups via `singleResolutionDialer`,
+  enforces bounded `429` cooldowns, and sweeps idle host entries via
+  `HostLimiter.SweepIdle`.
+- **Event `schema_version: 2`** (`internal/news`) sets `"schema_version": 2`,
+  removes the duplicate `article.source_id`, and omits zero `published_at`
+  via `omitzero`.
+- **Environment & strict config schema** (`internal/config`): renamed
+  `DEDUPE_*` to `STATE_*`, added `INDEX_CONCURRENCY`, `OUTBOX_MAX_AGE`,
+  `OUTBOX_MAX_ATTEMPTS`, `SHUTDOWN_TIMEOUT`, and `ADMIN_ADDR`, and rejected
+  multi-document YAML and trailing JSON tokens in `DecodeFile`.
+
+### Fixed
+
+- **Shutdown commit safety** (`internal/harvest`) wraps `State.Commit` and
+  `State.ApplyOutbox` in `context.WithoutCancel(ctx)` bounded by
+  `SHUTDOWN_TIMEOUT` so `SIGTERM` cannot discard in-flight delivery state.
+- **Double gzip decompression bug** (`internal/source`, `internal/httpx`)
+  exposing `StreamResponse.Uncompressed` so `.xml.gz` served with
+  `Content-Encoding: gzip` is not gunzipped twice.
+- **Proxied redirect SSRF enforcement & fail-closed DNS** (`internal/httpx`)
+  re-running `urlGuard` inside `CheckRedirect`, failing closed on DNS lookup
+  errors, and rejecting responses with mixed public and private IPs.
+- **Public-suffix sitemap index scoping** (`internal/source`) replacing the
+  suffix heuristic with `publicsuffix.EffectiveTLDPlusOne`, exact IP checks,
+  and empty-host rejection in `sameRegistrableHost`.
+- **Intra-source stage barrier** removed between `EnrichOne` and `Deliver`
+  so fast publisher articles flow immediately into delivery while slow hosts
+  are still scraping.
+
+### Security
+
+- **Go `/v2` module path & release workflow** updated `go.mod` and internal
+  imports to `github.com/samvad-hq/samvad-news-harvester/v2` for SemVer
+  v2 compatibility, upgraded Go to `1.26.12` + `cloud.google.com/go/pubsub/v2`
+  + `option.WithAuthCredentialsFile` (`govulncheck ./...`: `0` vulnerabilities),
+  and added `.github/workflows/release.yml` for cross-platform archives,
+  checksums, and multi-arch `ghcr.io` images.
+- **Hardened failure & secret handling** in SQS/SNS config validation,
+  `*url.Error` unwrapping on invalid proxy/source URLs, opaque `/readyz`
+  error bodies, loopback default bind for `ADMIN_ADDR`, and static `gosec`
+  plus `govulncheck` verification.
+
+### Removed
+
+- **`internal/dedupe`** replaced by `internal/state`.
+- **`goquery` and `cascadia`** dropped from direct parsing (plus moved GCP
+  Pub/Sub from deprecated `cloud.google.com/go/pubsub` v1 to `pubsub/v2`).
+
 ## [0.2.0] - 2026-09-10
 
 A full rewrite of the service internals, plus the throughput work that
@@ -273,3 +378,8 @@ Google News sitemap crawling with a per-provider proxy, Open Graph
 metadata scraping, bbolt-backed deduplication, and fan-out to HTTP, AWS
 SQS, AWS SNS and GCP Pub/Sub publishers, configured through `viper`,
 `zap` and `resty`.
+
+[Unreleased]: https://github.com/samvad-hq/samvad-news-harvester/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/samvad-hq/samvad-news-harvester/compare/v0.2.0...v2.0.0
+[0.2.0]: https://github.com/samvad-hq/samvad-news-harvester/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/samvad-hq/samvad-news-harvester/releases/tag/v0.1.0

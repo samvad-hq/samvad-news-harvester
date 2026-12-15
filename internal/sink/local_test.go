@@ -8,11 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/samvad-hq/samvad-news-harvester/internal/news"
-	"github.com/samvad-hq/samvad-news-harvester/internal/sink"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/news"
+	"github.com/samvad-hq/samvad-news-harvester/v2/internal/sink"
 	"github.com/stretchr/testify/require"
 )
 
@@ -25,12 +26,13 @@ func TestLogSinkWritesTheEvent(t *testing.T) {
 	s := sink.NewLog("local-log", sink.LogConfig{Level: "info"}, logger)
 	require.Equal(t, "local-log", s.Name())
 
-	evt := news.NewEvent("thehindu", "The Hindu", news.Article{
+	enc, err := news.EncodeEvent(news.NewEvent("thehindu", "The Hindu", news.Article{
 		ID:    "abc",
 		Title: "Headline",
 		URL:   "https://www.thehindu.com/story",
-	})
-	require.NoError(t, s.Send(context.Background(), evt))
+	}))
+	require.NoError(t, err)
+	require.NoError(t, s.Send(t.Context(), enc))
 
 	var line map[string]any
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &line))
@@ -64,13 +66,48 @@ func TestHTTPSinkPostsTheEvent(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "webhook", s.Name())
 
-	evt := news.NewEvent("thehindu", "The Hindu", news.Article{ID: "abc"})
-	require.NoError(t, s.Send(context.Background(), evt))
+	enc, err := news.EncodeEvent(news.NewEvent("thehindu", "The Hindu", news.Article{ID: "abc"}))
+	require.NoError(t, err)
+	require.NoError(t, s.Send(t.Context(), enc))
 
 	require.Equal(t, "POST", gotMethod)
 	require.Equal(t, "Bearer secret", gotAuth)
 	require.Equal(t, "application/json", gotContentType)
 	require.Equal(t, "abc", got.Article.ID)
+}
+
+func TestHTTPSinkBatchModePostsJSONArrayInOneRequest(t *testing.T) {
+	t.Parallel()
+
+	var requests atomic.Int32
+	var received []news.Event
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&received))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	s, err := sink.NewHTTP("webhook-batch", sink.HTTPConfig{
+		URL:     srv.URL,
+		Method:  "POST",
+		Timeout: 5 * time.Second,
+		Batch:   true,
+	})
+	require.NoError(t, err)
+
+	e1, err := news.EncodeEvent(news.NewEvent("s", "S", news.Article{ID: "1"}))
+	require.NoError(t, err)
+	e2, err := news.EncodeEvent(news.NewEvent("s", "S", news.Article{ID: "2"}))
+	require.NoError(t, err)
+
+	errs := s.SendBatch(t.Context(), []news.EncodedEvent{e1, e2})
+	require.Equal(t, []error{nil, nil}, errs)
+	require.Equal(t, int32(1), requests.Load())
+	require.Len(t, received, 2)
+	require.Equal(t, "1", received[0].Article.ID)
+	require.Equal(t, "2", received[1].Article.ID)
 }
 
 func TestHTTPSinkReportsAnErrorStatus(t *testing.T) {
@@ -85,16 +122,14 @@ func TestHTTPSinkReportsAnErrorStatus(t *testing.T) {
 	s, err := sink.NewHTTP("webhook", sink.HTTPConfig{URL: srv.URL, Method: "POST", Timeout: 5 * time.Second})
 	require.NoError(t, err)
 
-	err = s.Send(context.Background(), news.NewEvent("s", "S", news.Article{ID: "x"}))
+	enc, err := news.EncodeEvent(news.NewEvent("s", "S", news.Article{ID: "x"}))
+	require.NoError(t, err)
+
+	err = s.Send(t.Context(), enc)
 	require.ErrorContains(t, err, "500")
 	require.ErrorContains(t, err, "upstream exploded")
 }
 
-// TestHTTPSinkErrorDoesNotLeakTheWebhookSecretPath pins the fix for
-// finding #1: for a Slack/Discord/Teams-style webhook the URL path IS the
-// bearer credential, so a transport failure must never echo it. The error
-// must still name the host, which is what an operator needs to tell one
-// failing webhook from another.
 func TestHTTPSinkErrorDoesNotLeakTheWebhookSecretPath(t *testing.T) {
 	t.Parallel()
 
@@ -102,12 +137,15 @@ func TestHTTPSinkErrorDoesNotLeakTheWebhookSecretPath(t *testing.T) {
 	host := strings.TrimPrefix(srv.URL, "http://")
 	const secretPath = "/services/T00000000/B00000000/xxxxxxxxxxxxxxxxxxxxxxxx"
 	webhookURL := srv.URL + secretPath
-	srv.Close() // the address now refuses connections, forcing a transport error
+	srv.Close()
 
 	s, err := sink.NewHTTP("webhook", sink.HTTPConfig{URL: webhookURL, Method: "POST", Timeout: 2 * time.Second})
 	require.NoError(t, err)
 
-	sendErr := s.Send(context.Background(), news.NewEvent("s", "S", news.Article{ID: "x"}))
+	enc, err := news.EncodeEvent(news.NewEvent("s", "S", news.Article{ID: "x"}))
+	require.NoError(t, err)
+
+	sendErr := s.Send(t.Context(), enc)
 	require.Error(t, sendErr)
 	require.NotContains(t, sendErr.Error(), "T00000000")
 	require.NotContains(t, sendErr.Error(), secretPath)
@@ -118,7 +156,7 @@ func TestHTTPSinkHonoursCancellation(t *testing.T) {
 	t.Parallel()
 
 	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		<-release
 	}))
 	defer func() { close(release); srv.Close() }()
@@ -126,8 +164,11 @@ func TestHTTPSinkHonoursCancellation(t *testing.T) {
 	s, err := sink.NewHTTP("webhook", sink.HTTPConfig{URL: srv.URL, Method: "POST", Timeout: 5 * time.Second})
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	require.ErrorIs(t, s.Send(ctx, news.NewEvent("s", "S", news.Article{ID: "x"})), context.Canceled)
+	enc, err := news.EncodeEvent(news.NewEvent("s", "S", news.Article{ID: "x"}))
+	require.NoError(t, err)
+
+	require.ErrorIs(t, s.Send(ctx, enc), context.Canceled)
 }
